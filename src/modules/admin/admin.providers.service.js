@@ -19,6 +19,10 @@ const { createAuditLog } = require('../audit/audit.service');
 const { ADMIN_ACTIONS, ENTITY_TYPES, ACTOR_ROLES } = require('../audit/audit.constants');
 const { safeCreateAdminActorNotifications } = require('../notifications/notification.service');
 const { hasSecretValue, redactSecretText } = require('../../shared/utils/secretEncryption');
+const {
+    assertSafeProviderBaseUrl,
+    assertCredentialsReenteredForUrlChange,
+} = require('../../shared/utils/providerUrlSecurity');
 
 const extractProviderBalanceAmount = (balance) => {
     if (typeof balance === 'number') {
@@ -84,6 +88,9 @@ const normalizeProviderPayload = (data = {}, { applyDefaults = false } = {}) => 
     if (!normalized.providerCode && String(data.code || data.slug || '').toLowerCase() === 'fazer-cards') {
         normalized.providerCode = PROVIDER_CODES.FAZER_CARDS;
     }
+    if (!normalized.providerCode && (adapterType === 'luban-play' || String(data.code || data.slug || '').toLowerCase() === 'luban-play')) {
+        normalized.providerCode = PROVIDER_CODES.LUBAN_PLAY;
+    }
 
     if (data.bearerToken !== undefined && data.apiToken === undefined) {
         normalized.apiToken = data.bearerToken;
@@ -122,7 +129,9 @@ const getProviderById = async (id) => {
 // ─── Create ───────────────────────────────────────────────────────────────────
 
 const createProvider = async (data, adminId) => {
-    const provider = await Provider.create(normalizeProviderPayload(data, { applyDefaults: true }));
+    const payload = normalizeProviderPayload(data, { applyDefaults: true });
+    payload.baseUrl = await assertSafeProviderBaseUrl(payload.baseUrl);
+    const provider = await Provider.create(payload);
 
     createAuditLog({
         actorId: adminId,
@@ -160,11 +169,19 @@ const updateProvider = async (id, data, adminId) => {
         adapterType,
     } = normalizeProviderPayload(data);
 
+    let safeBaseUrl;
+    if (baseUrl !== undefined) {
+        safeBaseUrl = await assertSafeProviderBaseUrl(baseUrl);
+        if (safeBaseUrl !== provider.baseUrl) {
+            assertCredentialsReenteredForUrlChange(provider, { apiToken, apiKey, username, password });
+        }
+    }
+
     if (name !== undefined) provider.name = name;
     if (slug !== undefined) provider.slug = slug;
     if (providerCode !== undefined) provider.providerCode = providerCode;
     if (adapterType !== undefined) provider.adapterType = adapterType;
-    if (baseUrl !== undefined) provider.baseUrl = baseUrl;
+    if (safeBaseUrl !== undefined) provider.baseUrl = safeBaseUrl;
     if (integrationType !== undefined) provider.integrationType = integrationType;
     if (authType !== undefined) provider.authType = authType;
     if (apiToken !== undefined && hasSecretValue(apiToken)) provider.apiToken = apiToken;

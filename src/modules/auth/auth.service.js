@@ -48,8 +48,12 @@ const { safeCreateAdminActorNotifications } = require('../notifications/notifica
 // ─── Private Helpers ──────────────────────────────────────────────────────────
 
 /** Sign JWT for a user. */
-const signToken = (userId, role) =>
-    jwt.sign({ id: userId, role }, config.jwt.secret, {
+const signToken = (user) =>
+    jwt.sign({
+        id: user._id || user.id,
+        role: user.role,
+        v: Number(user.authVersion || 0),
+    }, config.jwt.secret, {
         expiresIn: config.jwt.expiresIn,
     });
 
@@ -117,21 +121,29 @@ const exchangeGoogleOAuthCode = async (code) => {
         throw new AuthenticationError('Your account is not active. Contact an administrator.');
     }
 
-    return {
-        token: signToken(user._id, user.role),
-        user: user.toSafeObject(),
-    };
+    if (requiresTwoFactor(user)) return startTwoFactorLogin(user);
+
+    createAuditLog({
+        actorId: user._id,
+        actorRole: ACTOR_ROLES[user.role] ?? user.role,
+        action: USER_ACTIONS.LOGIN_SUCCESS,
+        entityType: ENTITY_TYPES.USER,
+        entityId: user._id,
+        metadata: { email: user.email, method: 'google-oauth' },
+    });
+
+    return { token: signToken(user), user: user.toSafeObject() };
 };
 
 const TWO_FACTOR_PURPOSE = '2fa-pending';
 const TWO_FACTOR_TTL_MINUTES = 10;
 const TWO_FACTOR_TTL_MS = TWO_FACTOR_TTL_MINUTES * 60 * 1000;
 
-const signTwoFactorTempToken = (userId, role) =>
+const signTwoFactorTempToken = (user) =>
     jwt.sign(
-        { id: userId, role, purpose: TWO_FACTOR_PURPOSE },
+        { id: user._id, role: user.role, v: Number(user.authVersion || 0), purpose: TWO_FACTOR_PURPOSE },
         config.jwt.secret,
-        { expiresIn: `${TWO_FACTOR_TTL_MINUTES}m` }
+        { expiresIn: `${TWO_FACTOR_TTL_MINUTES}m`, jwtid: crypto.randomUUID() }
     );
 
 const hashSecret = (secret) =>
@@ -263,7 +275,7 @@ const clearTwoFactorChallenge = async (user) => {
 
 const issueTwoFactorChallenge = async (user) => {
     const otp = generateOtp();
-    const tempToken = signTwoFactorTempToken(user._id, user.role);
+    const tempToken = signTwoFactorTempToken(user);
     const expiresAt = new Date(Date.now() + TWO_FACTOR_TTL_MS);
 
     user.twoFactorOtp = hashSecret(otp);
@@ -292,6 +304,15 @@ const issueTwoFactorChallenge = async (user) => {
     };
 };
 
+const requiresTwoFactor = (user) => (
+    user.isTwoFactorEnabled || [ROLES.ADMIN, ROLES.SUPERVISOR].includes(user.role)
+);
+
+const startTwoFactorLogin = async (user) => ({
+    requires2FA: true,
+    ...await issueTwoFactorChallenge(user),
+});
+
 const verifyTwoFactorChallenge = (user, { otp, tempToken }) => {
     if (!tempToken) {
         throw new AuthenticationError('Two-factor verification token is required.');
@@ -306,7 +327,9 @@ const verifyTwoFactorChallenge = (user, { otp, tempToken }) => {
 
     if (
         decoded.purpose !== TWO_FACTOR_PURPOSE ||
-        String(decoded.id) !== String(user._id)
+        String(decoded.id) !== String(user._id) ||
+        decoded.role !== user.role ||
+        decoded.v !== Number(user.authVersion || 0)
     ) {
         throw new AuthenticationError('Invalid two-factor verification token.');
     }
@@ -553,19 +576,9 @@ const login = async ({ email, password }) => {
         throw new AuthenticationError('Invalid email or password.');
     }
 
-    if (user.isTwoFactorEnabled) {
-        const challenge = await issueTwoFactorChallenge(user);
-        return {
-            requires2FA: true,
-            tempToken: challenge.tempToken,
-            requestId: challenge.requestId,
-            email: challenge.email,
-            maskedEmail: challenge.maskedEmail,
-            expiresIn: challenge.expiresIn,
-        };
-    }
+    if (requiresTwoFactor(user)) return startTwoFactorLogin(user);
 
-    const token = signToken(user._id, user.role);
+    const token = signToken(user);
 
     createAuditLog({
         actorId: user._id,
@@ -804,7 +817,7 @@ const loginWithGoogle = (user) => {
         // Return a token-less response so the frontend can show the approval message.
         // Some frontends prefer a token even for pending users; adjust as needed.
         return {
-            token: null,
+            ready: false,
             user: user.toSafeObject(),
             message: 'Your account is awaiting admin approval. You will be notified once activated.',
         };
@@ -816,18 +829,7 @@ const loginWithGoogle = (user) => {
         );
     }
 
-    const token = signToken(user._id, user.role);
-
-    createAuditLog({
-        actorId: user._id,
-        actorRole: ACTOR_ROLES[user.role] ?? user.role,
-        action: USER_ACTIONS.LOGIN_SUCCESS,
-        entityType: ENTITY_TYPES.USER,
-        entityId: user._id,
-        metadata: { email: user.email, method: 'google-oauth' },
-    });
-
-    return { token, user: user.toSafeObject() };
+    return { ready: true };
 };
 
 const generate2FASecret = async (userId) => {
@@ -908,16 +910,36 @@ const verify2FA = async ({ otp, tempToken, requestId }) => {
 
     const user = await User.findById(decoded.id)
         .select('+twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires');
-    if (!user) throw new NotFoundError('User');
+    if (!user || user.deletedAt) throw new AuthenticationError('This account is no longer available.');
+    if (user.blockedAt) throw new UserBlockedError();
 
     if (user.status !== USER_STATUS.ACTIVE) {
         throw new AuthenticationError('Your account is not active. Contact an administrator.');
     }
 
     verifyTwoFactorChallenge(user, { otp, tempToken: tokenToVerify });
-    await clearTwoFactorChallenge(user);
+    const consumed = await User.updateOne({
+        _id: user._id,
+        twoFactorTempToken: user.twoFactorTempToken,
+        twoFactorTempTokenExpires: { $gt: new Date() },
+        role: user.role,
+        status: USER_STATUS.ACTIVE,
+        deletedAt: null,
+        blockedAt: null,
+        ...(decoded.v === 0 ? { authVersion: { $in: [0, null] } } : { authVersion: decoded.v }),
+    }, {
+        $set: {
+            twoFactorOtp: null,
+            twoFactorOtpExpires: null,
+            twoFactorTempToken: null,
+            twoFactorTempTokenExpires: null,
+        },
+    });
+    if (!consumed.modifiedCount) {
+        throw new AuthenticationError('Two-factor verification has expired. Please log in again.');
+    }
 
-    const token = signToken(user._id, user.role);
+    const token = signToken(user);
 
     createAuditLog({
         actorId: user._id,

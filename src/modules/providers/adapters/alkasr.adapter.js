@@ -101,6 +101,7 @@ const _buildClient = (baseURL, token, timeoutMs = DEFAULT_TIMEOUT_MS) => {
     const client = axios.create({
         baseURL,
         timeout: timeoutMs,
+        maxRedirects: 0,
         headers: {
             'api-token': token,
             'Content-Type': 'application/json',

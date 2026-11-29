@@ -809,7 +809,12 @@ const providerSummaryRows = (orders, currencyContext) => {
             group.orders.length,
             group.orders.filter((order) => order.status === ORDER_STATUS.COMPLETED).length,
             group.orders.filter((order) => [ORDER_STATUS.FAILED, ORDER_STATUS.CANCELED].includes(order.status)).length,
-            group.orders.filter((order) => [ORDER_STATUS.PENDING, ORDER_STATUS.PROCESSING, ORDER_STATUS.MANUAL_REVIEW].includes(order.status)).length,
+            group.orders.filter((order) => [
+                ORDER_STATUS.PENDING_PAYMENT,
+                ORDER_STATUS.PENDING,
+                ORDER_STATUS.PROCESSING,
+                ORDER_STATUS.MANUAL_REVIEW,
+            ].includes(order.status)).length,
             compactText(customer),
             Number(customerUsd.toDecimalPlaces(6).toNumber()),
             compactText(costs),

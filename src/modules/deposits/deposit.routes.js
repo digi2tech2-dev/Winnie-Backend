@@ -13,7 +13,7 @@ const validate = require('../../shared/middlewares/validate');
 const authenticate = require('../../shared/middlewares/authenticate');
 const authorize = require('../../shared/middlewares/authorize');
 const requireActiveUser = require('../../shared/middlewares/requireActiveUser');
-const { createUpload } = require('../../shared/middlewares/upload');
+const { createUpload, validateUploadedFiles } = require('../../shared/middlewares/upload');
 
 const depositUpload = createUpload('deposits');
 
@@ -34,6 +34,7 @@ router.post(
     '/',
     requireActiveUser,
     depositUpload.single('receipt'),
+    validateUploadedFiles,
     createDepositValidation, validate,
     depositController.createDeposit
 );

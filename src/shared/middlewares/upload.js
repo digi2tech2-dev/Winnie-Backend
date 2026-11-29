@@ -47,9 +47,104 @@ const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bm
 const BLOCKED_MIME_TYPES = new Set(['image/svg+xml']);
 const BLOCKED_EXTENSIONS = new Set(['.svg']);
 
+const FILE_SIGNATURE_BYTES = 16;
+const FILE_TYPES = Object.freeze({
+    jpeg: { mime: 'image/jpeg', extensions: new Set(['.jpg', '.jpeg']) },
+    png: { mime: 'image/png', extensions: new Set(['.png']) },
+    webp: { mime: 'image/webp', extensions: new Set(['.webp']) },
+    gif: { mime: 'image/gif', extensions: new Set(['.gif']) },
+    bmp: { mime: 'image/bmp', extensions: new Set(['.bmp']) },
+    pdf: { mime: 'application/pdf', extensions: new Set(['.pdf']) },
+});
+
 /** Deposits also accept PDFs */
 const DEPOSIT_MIME_TYPES = new Set([...IMAGE_MIME_TYPES, 'application/pdf']);
 const DEPOSIT_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, '.pdf']);
+
+const getUploadedFiles = (req) => {
+    const files = [];
+    if (req.file) files.push(req.file);
+    if (Array.isArray(req.files)) files.push(...req.files);
+    if (req.files && !Array.isArray(req.files) && typeof req.files === 'object') {
+        files.push(...Object.values(req.files).flat());
+    }
+
+    return [...new Map(files
+        .filter((file) => file?.path)
+        .map((file) => [file.path, file]))
+        .values()];
+};
+
+const readFileSignature = async (filePath) => {
+    const handle = await fs.promises.open(filePath, 'r');
+    try {
+        const buffer = Buffer.alloc(FILE_SIGNATURE_BYTES);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        return buffer.subarray(0, bytesRead);
+    } finally {
+        await handle.close();
+    }
+};
+
+const isPrefix = (buffer, bytes) => (
+    buffer.length >= bytes.length && bytes.every((byte, index) => buffer[index] === byte)
+);
+
+const detectFileType = (buffer) => {
+    if (isPrefix(buffer, [0xff, 0xd8, 0xff])) return 'jpeg';
+    if (isPrefix(buffer, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'png';
+    if (buffer.length >= 12
+        && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+        && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp';
+    if (buffer.length >= 6 && ['GIF87a', 'GIF89a'].includes(buffer.subarray(0, 6).toString('ascii'))) return 'gif';
+    if (isPrefix(buffer, [0x42, 0x4d])) return 'bmp';
+    if (buffer.subarray(0, 5).toString('ascii') === '%PDF-') return 'pdf';
+    return null;
+};
+
+const cleanupUploadedFiles = async (req) => {
+    await Promise.all(getUploadedFiles(req).map(async (file) => {
+        try {
+            await fs.promises.unlink(file.path);
+        } catch (error) {
+            if (error.code !== 'ENOENT') {
+                console.warn('[UPLOAD_CLEANUP_FAILED]', error.code || error.message);
+            }
+        }
+    }));
+};
+
+/**
+ * Validate bytes after Multer writes the file. Client MIME values and filenames
+ * are attacker-controlled, so neither is a safe content-type check by itself.
+ */
+const validateUploadedFiles = (req, _res, next) => {
+    void (async () => {
+        const files = getUploadedFiles(req);
+        for (const file of files) {
+            const signature = await readFileSignature(file.path);
+            const detectedType = detectFileType(signature);
+            const expectedExtension = path.extname(file.originalname || file.filename).toLowerCase();
+            const detectedDefinition = detectedType ? FILE_TYPES[detectedType] : null;
+
+            if (!detectedDefinition
+                || detectedDefinition.mime !== file.mimetype
+                || !detectedDefinition.extensions.has(expectedExtension)) {
+                throw new BusinessRuleError(
+                    'Uploaded file content does not match its declared file type.',
+                    'UPLOAD_CONTENT_TYPE_MISMATCH'
+                );
+            }
+
+            // Downstream metadata must describe verified content, not client input.
+            file.mimetype = detectedDefinition.mime;
+        }
+        next();
+    })().catch(async (error) => {
+        await cleanupUploadedFiles(req);
+        next(error);
+    });
+};
 
 // ── Factory ───────────────────────────────────────────────────────────────────
 
@@ -126,3 +221,6 @@ const createUpload = (category, options = {}) => {
 // Factory for creating category-specific uploaders
 module.exports = createUpload('deposits');   // backward-compatible default
 module.exports.createUpload = createUpload;
+module.exports.cleanupUploadedFiles = cleanupUploadedFiles;
+module.exports.detectFileType = detectFileType;
+module.exports.validateUploadedFiles = validateUploadedFiles;

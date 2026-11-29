@@ -211,6 +211,7 @@ const getProfile = catchAsync(async (req, res) => {
         username: user.username,
         phone: user.phone,
         country: user.country,
+        tamaraProfile: user.tamaraProfile || null,
         avatar: user.avatar,
         role: user.role,
         status: user.status,
@@ -470,7 +471,7 @@ const revealOrderDeliveredCodes = catchAsync(async (req, res) => {
  * Balance must be >= order cost (credit system removed).
  */
 const placeOrder = catchAsync(async (req, res) => {
-    const { productId, quantity, orderFieldsValues, link, target } = req.body;
+    const { productId, quantity, quoteId, orderFieldsValues, link, target } = req.body;
 
     // Merge top-level link/target into orderFieldsValues so they always
     // reach customerInput (SMM providers need these as provider params).
@@ -491,6 +492,8 @@ const placeOrder = catchAsync(async (req, res) => {
         productId,
         quantity: parseInt(quantity, 10) || 1,
         idempotencyKey: req.headers['idempotency-key'] || null,
+        quoteId,
+        requireQuoteConsent: true,
         orderFieldsValues: finalFields,
         auditContext,
     });
@@ -537,16 +540,19 @@ const getProducts = catchAsync(async (req, res) => {
         $and: [FAZER_CARDS_CUSTOMER_PRODUCT_FILTER],
     };
     if (req.query.search) {
-        filter.$or = [
-            { name: { $regex: req.query.search, $options: 'i' } },
-            { description: { $regex: req.query.search, $options: 'i' } },
-        ];
+        const search = escapeRegex(String(req.query.search).trim());
+        if (search) {
+            const searchRegex = { $regex: search, $options: 'i' };
+            filter.$or = req.query.nameOnly === 'true'
+                ? [{ name: searchRegex }]
+                : [{ name: searchRegex }, { description: searchRegex }];
+        }
     }
 
     const skip = (page - 1) * limit;
     const [products, total] = await Promise.all([
         Product.find(filter)
-            .sort({ name: 1 })
+            .sort({ name: 1, _id: 1 })
             .skip(skip)
             .limit(limit)
             .populate('providerProduct', 'externalProductId')

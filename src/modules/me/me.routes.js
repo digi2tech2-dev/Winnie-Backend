@@ -30,7 +30,7 @@ const { Router } = require('express');
 const me = require('./me.controller');
 const authenticate = require('../../shared/middlewares/authenticate');
 const requireActiveUser = require('../../shared/middlewares/requireActiveUser');
-const { createUpload } = require('../../shared/middlewares/upload');
+const { createUpload, validateUploadedFiles } = require('../../shared/middlewares/upload');
 const { body, param, query } = require('express-validator');
 const validate = require('../../shared/middlewares/validate');
 
@@ -114,6 +114,9 @@ const createOrderValidation = [
     body('quantity')
         .optional()
         .isInt({ min: 1 }).withMessage('quantity must be a positive integer'),
+    body('quoteId')
+        .optional()
+        .isMongoId().withMessage('Invalid checkout quote'),
 ];
 
 const quoteOrderValidation = [
@@ -184,6 +187,7 @@ const createDepositValidation = [
 router.post(
     '/deposits',
     depositUpload.any(),
+    validateUploadedFiles,
     createDepositValidation,
     validate,
     me.createDeposit

@@ -1,12 +1,18 @@
 'use strict';
 
 const mongoose = require('mongoose');
-const { Product, computeFinalPrice, PROVIDER_EXECUTION_MODES } = require('../products/product.model');
+const { Product, PROVIDER_EXECUTION_MODES } = require('../products/product.model');
 const { Provider } = require('../providers/provider.model');
 const { ProviderProduct, FULFILLMENT_MODES } = require('../providers/providerProduct.model');
 const { ProviderDeliveredCode, DELIVERY_STATUSES } = require('../providers/fazercards/providerDeliveredCode.model');
 const { PROVIDER_CODES } = require('../providers/provider.constants');
-const { Order, ORDER_STATUS, ORDER_EXECUTION_TYPES } = require('./order.model');
+const {
+    Order,
+    ORDER_STATUS,
+    ORDER_EXECUTION_TYPES,
+    ORDER_PAYMENT_METHODS,
+} = require('./order.model');
+const { CheckoutQuote, CHECKOUT_QUOTE_STATUS, CHECKOUT_QUOTE_PAYMENT_METHODS } = require('./checkoutQuote.model');
 const { Review } = require('../reviews/review.model');
 const { getNextSequence } = require('./counter.model');
 const { debitWalletAtomic, refundWalletAtomic } = require('../wallet/wallet.service');
@@ -39,15 +45,23 @@ const {
     notifyOrderFailed,
     notifyOrderRefunded,
 } = require('../notifications/notification.events');
-const { getLivePrice, invalidate: invalidatePriceCache } = require('../providers/providerPriceCache');
+const { getLivePrice } = require('../providers/providerPriceCache');
+const { applyLiveProviderPrice } = require('../providers/providerProductSync.service');
 const { toDecimal, toStr, toFiat, multiply, subtract, add, isPositive, compare } = require('../../shared/utils/decimalPrecision');
 const config = require('../../config/config');
 const fazerCardsContracts = require('../providers/fazercards/fazercardsContracts');
+const {
+    evaluateFazerCardsReadiness,
+    READINESS_OPERATIONS,
+} = require('../providers/fazercards/fazercardsReadiness.service');
 
 const XENA_EXTERNAL_PRODUCT_ID = 'xena-dynamic-recharge';
+const CHECKOUT_QUOTE_TTL_MS = 10 * 60 * 1000;
+const serializeDecimal = (value) => toStr(toDecimal(value));
 const XENA_TARGET_FIELD_KEY = 'target_uid';
 const XENA_LEGACY_TARGET_FIELD_KEY = 'account_id';
 const FAZER_CARDS_CODE_DELIVERY_FAMILIES = new Set(['GIFTCARDS', 'GAME_KEYS']);
+const KANZCOINS_PROVIDER_SLUG = 'kanzcoins';
 
 const _hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, key);
 
@@ -108,47 +122,8 @@ const _canonicalizeXenaOrderFields = async ({ product, orderFieldsValues, sessio
 };
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// JIT PRICE AUTO-UPDATE HELPER
+// PRE-DEBIT PROVIDER PRICE GUARD
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-
-/**
- * Fire-and-forget: update the product's providerPrice, basePrice, and
- * finalPrice when a JIT check detects the provider has raised the price.
- *
- * Uses the same formula as the sync engine (providerProductSync.service.js)
- * so prices remain consistent.
- *
- * Runs OUTSIDE any transaction â€” it is OK if this fails; the next sync
- * cycle will correct it anyway. The important thing is that the ORDER
- * was already aborted.
- *
- * @param {ObjectId}           productId
- * @param {number}             newProviderPrice   - live rawPrice from provider
- * @param {'percentage'|'fixed'} markupType
- * @param {number}             markupValue
- * @private
- */
-const _autoUpdateProductPrice = (productId, newProviderPrice, markupType, markupValue) => {
-    // Intentionally NOT awaited â€” fire-and-forget
-    (async () => {
-        try {
-            const safeProviderPrice = String(newProviderPrice);
-            const newFinalPrice = computeFinalPrice(safeProviderPrice, markupType, markupValue);
-            const newBasePrice = newFinalPrice ?? safeProviderPrice;
-
-            await Product.findByIdAndUpdate(productId, {
-                $set: {
-                    providerPrice: safeProviderPrice,
-                    finalPrice: newFinalPrice,
-                    basePrice: newBasePrice,
-                },
-            });
-        } catch (err) {
-            // Swallow â€” the sync engine will correct this on its next run.
-            // A failed auto-update must never crash the process.
-        }
-    })();
-};
 
 const _assertProductAvailable = (product) => {
     if (!product) throw new NotFoundError('Product');
@@ -250,6 +225,9 @@ const normalizeUpper = (value) => String(value || '').trim().toUpperCase();
 const isFazerCardsProduct = (product = {}) =>
     normalizeUpper(product.providerCode) === PROVIDER_CODES.FAZER_CARDS;
 
+const isKanzcoinsProvider = (adapter) =>
+    String(adapter?.provider?.slug || '').trim().toLowerCase() === KANZCOINS_PROVIDER_SLUG;
+
 const isCodeDeliveryOrderLike = (order = {}, product = {}) => {
     const familyKey = normalizeUpper(order.familyKey || product.familyKey);
     const fulfillmentMode = normalizeUpper(order.fulfillmentMode || product.fulfillmentMode);
@@ -270,7 +248,9 @@ const serializeOrderWithDeliveryMetadata = (order, deliveredCodeCount = 0) => {
 
 const sanitizeOrderForCustomer = (order) => {
     const plain = order && typeof order.toObject === 'function' ? order.toObject() : { ...(order || {}) };
-    if (plain.status === ORDER_STATUS.COMPLETED) {
+    if (plain.status === ORDER_STATUS.PENDING_PAYMENT) {
+        plain.customerStatusMessage = 'بانتظار إتمام الدفع عبر تمارا';
+    } else if (plain.status === ORDER_STATUS.COMPLETED) {
         plain.customerStatusMessage = plain.hasDeliveredCodes
             ? 'الكود الرقمي جاهز للعرض'
             : 'تم إكمال الطلب';
@@ -418,7 +398,14 @@ const _getQuantityValidation = (qty, product) => {
     };
 };
 
-const calculateOrderPricing = async ({ userId, product, quantity, session = null, enforceQuantityLimits = true }) => {
+const calculateOrderPricing = async ({
+    userId,
+    product,
+    quantity,
+    session = null,
+    enforceQuantityLimits = true,
+    settlementCurrency = null,
+}) => {
     _assertProductAvailable(product);
     const qty = enforceQuantityLimits
         ? _normaliseOrderQuantity(quantity, product)
@@ -439,7 +426,8 @@ const calculateOrderPricing = async ({ userId, product, quantity, session = null
     const userDoc = await userQuery;
     if (!userDoc) throw new NotFoundError('User');
 
-    const userCurrency = userDoc.currency ?? 'USD';
+    const walletCurrency = userDoc.currency ?? 'USD';
+    const userCurrency = String(settlementCurrency || walletCurrency).trim().toUpperCase();
     const conversion = await convertUsdToUserCurrency(Number(toDecimal(usdTotalPrice).toNumber()), userCurrency, {
         purpose: RATE_PURPOSES.PURCHASE,
     });
@@ -465,6 +453,7 @@ const calculateOrderPricing = async ({ userId, product, quantity, session = null
         usdTotalPrice,
         profitUsd,
         userCurrency,
+        walletCurrency,
         rateSnapshot,
         purchaseRateSnapshot,
         rateType: 'purchase',
@@ -474,17 +463,40 @@ const calculateOrderPricing = async ({ userId, product, quantity, session = null
     };
 };
 
-const quoteOrder = async ({ userId, productId, quantity }) => {
+const quoteOrder = async ({ userId, productId, quantity, settlementCurrency = null, paymentMethod = CHECKOUT_QUOTE_PAYMENT_METHODS.WALLET }) => {
     const product = await Product.findById(productId);
     const quote = await calculateOrderPricing({
         userId,
         product,
         quantity,
         enforceQuantityLimits: false,
+        settlementCurrency,
     });
     const quantityValidation = _getQuantityValidation(quote.qty, product);
 
+    const createdAt = new Date();
+    const checkoutQuote = await CheckoutQuote.create({
+        userId,
+        productId: product._id,
+        quantity: quote.qty,
+        paymentMethod,
+        currency: quote.userCurrency,
+        payableAmount: quote.chargedAmount.toFixed(2),
+        totalUsd: serializeDecimal(quote.usdTotalPrice),
+        customerUnitPriceUsd: serializeDecimal(quote.pricing.customerUnitPriceUsd),
+        basePriceSnapshot: serializeDecimal(quote.pricing.basePrice),
+        markupPercentage: serializeDecimal(quote.pricing.markupPercentage || 0),
+        groupId: quote.pricing.groupId || null,
+        groupPercentage: serializeDecimal(quote.pricing.groupPercentage || 0),
+        purchaseRateSnapshot: serializeDecimal(quote.purchaseRateSnapshot),
+        rateType: quote.rateType,
+        expiresAt: new Date(createdAt.getTime() + CHECKOUT_QUOTE_TTL_MS),
+    });
+
     return {
+        quoteId: checkoutQuote._id.toString(),
+        quoteCreatedAt: createdAt,
+        quoteExpiresAt: checkoutQuote.expiresAt,
         productId: product._id.toString(),
         quantity: quote.qty,
         minQty: product.minQty,
@@ -510,7 +522,10 @@ const quoteOrder = async ({ userId, productId, quantity }) => {
         displayTotal: `${quote.userCurrency} ${quote.chargedAmount.toFixed(2)}`,
         walletBalance: quote.walletBalance,
         hasEnoughBalance: quote.hasEnoughBalance,
-        canSubmit: quantityValidation.isQuantityValid && quote.hasEnoughBalance,
+        paymentMethod,
+        canSubmit: quantityValidation.isQuantityValid && (
+            paymentMethod !== CHECKOUT_QUOTE_PAYMENT_METHODS.WALLET || quote.hasEnoughBalance
+        ),
         basePriceSnapshot: quote.pricing.basePrice,
         markupPercentage: quote.pricing.markupPercentage,
         finalPriceCharged: quote.pricing.customerUnitPriceUsd,
@@ -522,16 +537,59 @@ const quoteOrder = async ({ userId, productId, quantity }) => {
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /**
+ * Read the supplier's current price immediately before checkout begins.
+ *
+ * The read deliberately bypasses the catalog TTL. For sync-priced products,
+ * the shared propagation path recalculates the public price before the
+ * financial transaction reads it. A supplier outage remains non-blocking so
+ * it cannot create a new customer-facing checkout failure on its own.
+ */
+const refreshLinkedProviderPriceBeforeCheckout = async ({ product, provider }) => {
+    if (
+        !isKanzcoinsProvider(provider)
+        || isFazerCardsProduct(product)
+        || !product?.provider
+        || !product?.providerProduct
+        || !provider
+    ) {
+        return;
+    }
+
+    try {
+        const providerProduct = await ProviderProduct.findById(product.providerProduct)
+            .select('externalProductId')
+            .lean();
+        if (!providerProduct?.externalProductId) return;
+
+        const livePrice = await getLivePrice(
+            String(product.provider),
+            providerProduct.externalProductId,
+            provider,
+            { forceRefresh: true }
+        );
+        if (livePrice === null || livePrice === undefined) return;
+
+        if (product.providerPrice != null && compare(String(livePrice), String(product.providerPrice)) === 0) {
+            return;
+        }
+
+        await applyLiveProviderPrice({
+            providerProductId: product.providerProduct,
+            rawPrice: livePrice,
+        });
+    } catch (error) {
+        console.warn(
+            `[Order] Fresh provider price refresh failed for product ${product?._id}: ${error.message}`
+        );
+    }
+};
+
+/**
  * Create a new order with full financial safety.
  *
- * For AUTOMATIC products (linked to a provider):
- *   - Order lands in PROCESSING status after the financial transaction commits.
- *   - executeOrder() is called fire-and-forget, so the HTTP response is
- *     returned to the client immediately with PROCESSING status.
- *   - The fulfillment engine handles provider call + result handling + refund.
- *
- * For MANUAL products:
- *   - Behaviour unchanged. Order lands in PENDING status (admin fulfils manually).
+ * For AUTOMATIC products (linked to a provider), fulfillment starts after the
+ * financial transaction commits. Manual products remain PENDING for admin
+ * handling.
  *
  * @param {Object}      params
  * @param {ObjectId}    params.userId
@@ -539,9 +597,9 @@ const quoteOrder = async ({ userId, productId, quantity }) => {
  * @param {number}      params.quantity
  * @param {string|null} params.idempotencyKey
  * @param {Object|null} params.auditContext
- * @param {Object|null} params.orderFieldsValues  - dynamic field values submitted by customer
- * @param {Object|null} params.customerInput       - pre-validated dynamic field input
- * @param {Object|null} params.provider           - adapter instance (injected for testability)
+ * @param {Object|null} params.orderFieldsValues
+ * @param {Object|null} params.customerInput
+ * @param {Object|null} params.provider
  */
 const createOrder = async ({
     userId,
@@ -555,6 +613,10 @@ const createOrder = async ({
     source = 'web',
     apiKeyPrefix = null,
     externalOrderId = null,
+    quoteId = null,
+    requireQuoteConsent = false,
+    priceRecovery = null,
+    suppressNotifications = false,
 }) => {
     const actionUser = await User.findById(userId).select('identityVerificationRequired');
     if (!actionUser) throw new NotFoundError('User');
@@ -640,6 +702,10 @@ const createOrder = async ({
         source,
         apiKeyPrefix,
         externalOrderId,
+        quoteId,
+        requireQuoteConsent,
+        priceRecovery,
+        suppressNotifications,
     });
 
 };
@@ -663,9 +729,23 @@ const _attemptCreateOrder = async (
         source = 'web',
         apiKeyPrefix = null,
         externalOrderId = null,
+        quoteId = null,
+        requireQuoteConsent = false,
+        priceRecovery = null,
+        suppressNotifications = false,
     },
     isRetry = false
 ) => {
+    // A supplier price must be refreshed before allocating an order number,
+    // opening a transaction, or touching the wallet. The transaction below
+    // reloads this product after the sync-price propagation completes.
+    const preflightProduct = await Product.findById(productId);
+    _assertProductAvailable(preflightProduct);
+    _normaliseOrderQuantity(quantity, preflightProduct);
+    await refreshLinkedProviderPriceBeforeCheckout({
+        product: preflightProduct,
+        provider,
+    });
 
     const session = await mongoose.startSession();
 
@@ -689,6 +769,27 @@ const _attemptCreateOrder = async (
 
         // â”€â”€ 2. Validate Quantity Bounds â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const qty = _normaliseOrderQuantity(quantity, product);
+
+        let acceptedQuote = null;
+        if (requireQuoteConsent) {
+            if (!quoteId || !mongoose.Types.ObjectId.isValid(quoteId)) {
+                throw new BusinessRuleError('Please review the current price before ordering.', 'QUOTE_REQUIRED');
+            }
+            acceptedQuote = await CheckoutQuote.findOne({
+                _id: quoteId,
+                userId,
+                productId: product._id,
+                quantity: qty,
+                paymentMethod: CHECKOUT_QUOTE_PAYMENT_METHODS.WALLET,
+                status: CHECKOUT_QUOTE_STATUS.ACTIVE,
+            }).session(session);
+            if (!acceptedQuote) {
+                throw new BusinessRuleError('This checkout quote is no longer available. Please review the current price.', 'QUOTE_INVALID');
+            }
+            if (acceptedQuote.expiresAt.getTime() <= Date.now()) {
+                throw new BusinessRuleError('This checkout quote has expired. Please review the current price.', 'QUOTE_EXPIRED');
+            }
+        }
 
         // â”€â”€ 2b. Validate / capture dynamic order fields â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         // Runs BEFORE any financial mutation so a bad field value costs nothing.
@@ -715,57 +816,40 @@ const _attemptCreateOrder = async (
         }
         assertFazerCardsManualCustomerInput(product, fazerCardsMode, customerInput);
 
-        // â”€â”€ 2c. JIT Provider Price Verification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        //
-        // If this product is linked to a provider, verify the provider's live
-        // price hasn't increased since the last catalog sync.  This prevents
-        // selling at a loss when a provider raises prices between sync cycles.
-        //
-        // Performance: uses an in-memory cache (5-min TTL) so the full catalog
-        // is fetched at most once per provider per TTL window.
-        //
-        // Fault-tolerant: if the provider API is unreachable, the order
-        // proceeds with the cached DB price.  A transient outage should NOT
-        // block legitimate orders.
-        //
-        if (!isFazerCardsProduct(product) && product.provider && product.providerProduct && provider) {
-            try {
-                // Look up the externalProductId from the linked ProviderProduct
-                const ppDoc = await ProviderProduct.findById(product.providerProduct)
-                    .select('externalProductId')
-                    .lean();
-
-                if (ppDoc?.externalProductId) {
-                    const livePrice = await getLivePrice(
-                        String(product.provider),
-                        ppDoc.externalProductId,
-                        provider
-                    );
-
-                    if (livePrice !== null && product.providerPrice != null) {
-                        // Use decimal.js for lossless comparison (prices are 50dp strings)
-                        if (compare(String(livePrice), String(product.providerPrice)) > 0) {
-                            // â”€â”€ Price increased â€” abort order, auto-update DB â”€â”€
-                            _autoUpdateProductPrice(product._id, livePrice, product.markupType, product.markupValue);
-                            invalidatePriceCache(String(product.provider));
-
-                            throw new BusinessRuleError(
-                                'The provider has increased the price for this service. ' +
-                                'The catalog has been automatically updated. ' +
-                                'Please refresh and review the new price before ordering.',
-                                'PROVIDER_PRICE_INCREASED'
-                            );
-                        }
-                    }
-                }
-            } catch (jitErr) {
-                // Re-throw our own BusinessRuleError (price increase abort)
-                if (jitErr.code === 'PROVIDER_PRICE_INCREASED') throw jitErr;
-                // Swallow all other errors (API timeout, network failure, etc.)
-                // â€” proceed with the cached DB price rather than blocking the order.
+        // Deterministic, local FazerCards blockers must fail before the
+        // wallet debit. This does not call the provider or decide uncertain
+        // provider outcomes, which remain part of post-debit fulfillment.
+        if (fazerCardsMode?.isAutoProvider === true && product.providerExecutionEnabled === true) {
+            const [providerProduct, providerDoc] = await Promise.all([
+                product.providerProduct
+                    ? ProviderProduct.findById(product.providerProduct).session(session).lean()
+                    : null,
+                product.provider
+                    ? Provider.findById(product.provider).select('name slug providerCode isActive').session(session).lean()
+                    : null,
+            ]);
+            const readiness = evaluateFazerCardsReadiness({
+                product,
+                providerProduct,
+                provider: providerDoc,
+                operation: READINESS_OPERATIONS.CUSTOMER_AUTOMATIC_PURCHASE,
+                purchaseContext: { quantity: qty },
+            });
+            if (!readiness.ready) {
+                const firstReason = readiness.reasons[0] || {};
+                throw new BusinessRuleError(
+                    firstReason.message || 'This FazerCards product is not ready for automatic fulfillment.',
+                    firstReason.code || 'FAZERCARDS_AUTOMATIC_FULFILLMENT_NOT_READY',
+                    { reasons: readiness.reasons }
+                );
             }
         }
 
+        // â”€â”€ 2c. JIT Provider Price Verification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        //
+        // Supplier pricing was refreshed before this transaction began. Do not
+        // perform provider network I/O while a wallet transaction is open.
+        //
         // â”€â”€ 3. Pricing Engine (USD) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const orderPricing = await calculateOrderPricing({ userId, product, quantity: qty, session });
         const pricing = orderPricing.pricing;
@@ -784,6 +868,11 @@ const _attemptCreateOrder = async (
         // â”€â”€ FINAL ROUNDING â€” only place we round to 2dp â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const chargedAmount = orderPricing.chargedAmount;
 
+        // A quote still proves ownership, product, quantity, expiry, and
+        // one-time checkout intent. Its price snapshot is intentionally not a
+        // blocking condition: checkout uses the supplier price refreshed at
+        // the start of this attempt and debits that recalculated amount.
+
         // â”€â”€ 3c. FINAL PRICE GUARD â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         // Prevent NaN / Infinity / zero from reaching the wallet debit.
         if (!Number.isFinite(chargedAmount) || chargedAmount <= 0) {
@@ -797,6 +886,17 @@ const _attemptCreateOrder = async (
         }
 
         const orderId = new mongoose.Types.ObjectId();
+
+        if (acceptedQuote) {
+            const consumed = await CheckoutQuote.updateOne(
+                { _id: acceptedQuote._id, userId, status: CHECKOUT_QUOTE_STATUS.ACTIVE },
+                { $set: { status: CHECKOUT_QUOTE_STATUS.CONSUMED, consumedAt: new Date(), consumedOrderId: orderId } },
+                { session }
+            );
+            if (consumed.modifiedCount !== 1) {
+                throw new BusinessRuleError('This checkout quote was already used. Please review the current price.', 'QUOTE_ALREADY_USED');
+            }
+        }
 
         // â”€â”€ 4. Atomic Debit (in user currency) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const { walletDeducted, creditUsedAmount } = await debitWalletAtomic({
@@ -889,6 +989,7 @@ const _attemptCreateOrder = async (
             source,
             apiKeyPrefix,
             externalOrderId,
+            priceRecovery,
         };
         if (idempotencyKey) orderData.idempotencyKey = idempotencyKey;
 
@@ -986,7 +1087,9 @@ const _attemptCreateOrder = async (
             });
         }
 
-        notifyOrderCreated(order, { manualReview: isManualOrder });
+        if (!suppressNotifications) {
+            notifyOrderCreated(order, { manualReview: isManualOrder });
+        }
 
         if (isAutomatic) {
             createAuditLog({
@@ -1031,6 +1134,10 @@ const _attemptCreateOrder = async (
                     source,
                     apiKeyPrefix,
                     externalOrderId,
+                    quoteId,
+                    requireQuoteConsent,
+                    priceRecovery,
+                    suppressNotifications,
                 },
                 true
             );
@@ -1060,6 +1167,188 @@ const _attemptCreateOrder = async (
  *   Guard 1 â€” status check:    order.status === 'FAILED'  â†’ already failed
  *   Guard 2 â€” timestamp check: order.refundedAt !== null  â†’ already refunded
  */
+/**
+ * Creates an immutable order snapshot for a Tamara checkout.  No wallet
+ * balance, credit line, or provider fulfillment is touched here: only a
+ * verified payment lifecycle may move this order to PROCESSING.
+ */
+const createPendingTamaraOrder = async ({
+    userId,
+    productId,
+    quantity,
+    tamaraCurrency,
+    idempotencyKey = null,
+    auditContext = null,
+    orderFieldsValues = null,
+    customerInput: validatedCustomerInput = null,
+    quoteId = null,
+    requireQuoteConsent = true,
+} = {}) => {
+    const normalizedCurrency = String(tamaraCurrency || '').trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(normalizedCurrency)) {
+        throw new BusinessRuleError('Tamara checkout currency is invalid.', 'TAMARA_CURRENCY_INVALID');
+    }
+
+    const actionUser = await User.findById(userId).select('identityVerificationRequired');
+    if (!actionUser) throw new NotFoundError('User');
+    assertIdentityVerificationNotRequired(actionUser);
+
+    const scopedIdempotencyKey = idempotencyKey ? `tamara:${String(idempotencyKey).slice(0, 150)}` : null;
+    if (scopedIdempotencyKey) {
+        const existing = await Order.findOne({ userId, idempotencyKey: scopedIdempotencyKey });
+        if (existing) return { order: existing, idempotent: true };
+    }
+
+    const preflightProduct = await Product.findById(productId);
+    _assertProductAvailable(preflightProduct);
+    _normaliseOrderQuantity(quantity, preflightProduct);
+
+    let provider = null;
+    let providerCode = null;
+    if (preflightProduct.provider) {
+        const providerDoc = await Provider.findById(preflightProduct.provider);
+        providerCode = String(providerDoc?.slug || providerDoc?.name || '').trim().toLowerCase() || null;
+        if (providerDoc?.isActive) provider = getProviderAdapter(providerDoc);
+    }
+    await refreshLinkedProviderPriceBeforeCheckout({ product: preflightProduct, provider });
+
+    const session = await mongoose.startSession();
+    const orderNumber = await getNextSequence('orderNumber', 9999);
+    try {
+        session.startTransaction({
+            readConcern: { level: 'snapshot' },
+            writeConcern: { w: 'majority' },
+        });
+
+        const product = await Product.findById(productId).session(session);
+        _assertProductAvailable(product);
+        const qty = _normaliseOrderQuantity(quantity, product);
+        const fazerCardsMode = getFazerCardsExecutionMode(product);
+
+        let acceptedQuote = null;
+        if (requireQuoteConsent) {
+            if (!quoteId || !mongoose.Types.ObjectId.isValid(quoteId)) {
+                throw new BusinessRuleError('Please review the current price before ordering.', 'QUOTE_REQUIRED');
+            }
+            acceptedQuote = await CheckoutQuote.findOne({
+                _id: quoteId,
+                userId,
+                productId: product._id,
+                quantity: qty,
+                paymentMethod: CHECKOUT_QUOTE_PAYMENT_METHODS.TAMARA,
+                status: CHECKOUT_QUOTE_STATUS.ACTIVE,
+            }).session(session);
+            if (!acceptedQuote) {
+                throw new BusinessRuleError('This checkout quote is no longer available. Please review the current price.', 'QUOTE_INVALID');
+            }
+            if (String(acceptedQuote.currency || '').toUpperCase() !== normalizedCurrency) {
+                throw new BusinessRuleError('This checkout quote uses a different payment currency. Please review the current price.', 'QUOTE_CURRENCY_MISMATCH');
+            }
+            if (acceptedQuote.expiresAt.getTime() <= Date.now()) {
+                throw new BusinessRuleError('This checkout quote has expired. Please review the current price.', 'QUOTE_EXPIRED');
+            }
+        }
+
+        let customerInput = validatedCustomerInput;
+        if (!customerInput && product.orderFields && product.orderFields.length > 0) {
+            const canonical = await _canonicalizeXenaOrderFields({ product, orderFieldsValues, session });
+            customerInput = validateOrderFields(canonical.orderFields, canonical.orderFieldsValues);
+        } else if (!customerInput && orderFieldsValues && typeof orderFieldsValues === 'object' && Object.keys(orderFieldsValues).length > 0) {
+            customerInput = { values: orderFieldsValues, fieldsSnapshot: [] };
+        }
+        assertFazerCardsManualCustomerInput(product, fazerCardsMode, customerInput);
+
+        const pricingResult = await calculateOrderPricing({
+            userId,
+            product,
+            quantity: qty,
+            session,
+            settlementCurrency: normalizedCurrency,
+        });
+        const { pricing, usdTotalPrice, profitUsd, userCurrency, rateSnapshot, purchaseRateSnapshot, chargedAmount } = pricingResult;
+        if (!Number.isFinite(chargedAmount) || chargedAmount <= 0) {
+            throw new BusinessRuleError('Invalid Tamara order price calculation.', 'INVALID_PRICE_CALCULATION');
+        }
+
+        const orderId = new mongoose.Types.ObjectId();
+        if (acceptedQuote) {
+            const consumed = await CheckoutQuote.updateOne(
+                { _id: acceptedQuote._id, userId, status: CHECKOUT_QUOTE_STATUS.ACTIVE },
+                { $set: { status: CHECKOUT_QUOTE_STATUS.CONSUMED, consumedAt: new Date(), consumedOrderId: orderId } },
+                { session }
+            );
+            if (consumed.modifiedCount !== 1) {
+                throw new BusinessRuleError('This checkout quote was already used. Please review the current price.', 'QUOTE_ALREADY_USED');
+            }
+        }
+
+        const isAutomatic = fazerCardsMode
+            ? fazerCardsMode.isAutoProvider && product.providerExecutionEnabled === true
+            : product.executionType === ORDER_EXECUTION_TYPES.AUTOMATIC;
+        const [order] = await Order.create([{
+            _id: orderId,
+            userId,
+            productId: product._id,
+            orderNumber,
+            quantity: qty,
+            basePriceSnapshot: pricing.basePrice,
+            markupPercentageSnapshot: pricing.markupPercentage,
+            groupNameSnapshot: pricing.groupName,
+            groupPercentageSnapshot: pricing.groupPercentage,
+            finalPriceCharged: pricing.customerUnitPriceUsd,
+            groupIdSnapshot: pricing.groupId,
+            profitUsd,
+            unitPrice: pricing.customerUnitPriceUsd,
+            totalPrice: String(chargedAmount),
+            walletDeducted: 0,
+            creditUsedAmount: '0',
+            paymentMethod: ORDER_PAYMENT_METHODS.TAMARA,
+            status: ORDER_STATUS.PENDING_PAYMENT,
+            executionType: isAutomatic ? ORDER_EXECUTION_TYPES.AUTOMATIC : ORDER_EXECUTION_TYPES.MANUAL,
+            familyKey: product.familyKey || null,
+            fulfillmentMode: product.fulfillmentMode || null,
+            customerInput,
+            providerCode: providerCode || (product.providerCode ? String(product.providerCode).toLowerCase().trim() : null),
+            currency: userCurrency,
+            rateSnapshot,
+            purchaseRateSnapshot,
+            rateType: 'purchase',
+            usdAmount: usdTotalPrice,
+            chargedAmount,
+            source: 'web',
+            idempotencyKey: scopedIdempotencyKey || undefined,
+        }], { session });
+
+        await session.commitTransaction();
+        createAuditLog({
+            actorId: auditContext?.actorId ?? userId,
+            actorRole: auditContext?.actorRole ?? ACTOR_ROLES.CUSTOMER,
+            ipAddress: auditContext?.ipAddress ?? null,
+            userAgent: auditContext?.userAgent ?? null,
+            action: ORDER_ACTIONS.CREATED,
+            entityType: ENTITY_TYPES.ORDER,
+            entityId: order._id,
+            metadata: {
+                paymentMethod: ORDER_PAYMENT_METHODS.TAMARA,
+                status: ORDER_STATUS.PENDING_PAYMENT,
+                currency: userCurrency,
+                chargedAmount,
+                walletDeducted: 0,
+            },
+        });
+        return { order, idempotent: false };
+    } catch (error) {
+        if (session.inTransaction()) await session.abortTransaction();
+        if (error?.code === 11000 && scopedIdempotencyKey) {
+            const existing = await Order.findOne({ userId, idempotencyKey: scopedIdempotencyKey });
+            if (existing) return { order: existing, idempotent: true };
+        }
+        throw error;
+    } finally {
+        session.endSession();
+    }
+};
+
 const markOrderAsFailed = async (orderId, auditContext = null) => {
     const session = await mongoose.startSession();
 
@@ -1071,6 +1360,13 @@ const markOrderAsFailed = async (orderId, auditContext = null) => {
 
         const order = await Order.findById(orderId).session(session);
         if (!order) throw new NotFoundError('Order');
+
+        if (order.paymentMethod !== ORDER_PAYMENT_METHODS.WALLET) {
+            throw new BusinessRuleError(
+                'External-payment orders must be canceled or refunded through their payment provider.',
+                'EXTERNAL_PAYMENT_REFUND_REQUIRED'
+            );
+        }
 
         const existingRefund = await WalletTransaction.findOne({
             reference: order._id,
@@ -1256,6 +1552,13 @@ const processOrderRefund = async (orderId, remains = 0, auditContext = null) => 
 
         const order = await Order.findById(orderId).session(session);
         if (!order) throw new NotFoundError('Order');
+
+        if (order.paymentMethod !== ORDER_PAYMENT_METHODS.WALLET) {
+            throw new BusinessRuleError(
+                'External-payment orders must be refunded through their payment provider.',
+                'EXTERNAL_PAYMENT_REFUND_REQUIRED'
+            );
+        }
 
         // Idempotency guard
         if (order.refunded === true) {
@@ -1500,15 +1803,41 @@ const revealDeliveredCodes = async (orderId, userId, auditContext = null) => {
 // QUERIES
 // -----------------------------------------------------------------------------
 
+// A Kanz price-recovery keeps the original order for financial/audit history,
+// but customers should only see the replacement checkout that actually carries
+// their current order. Admin queries deliberately retain both records.
+const customerVisibleOrderFilter = {
+    'priceRecovery.state': { $ne: 'REPLACED' },
+};
+
+const resolveCustomerVisibleOrder = async (order) => {
+    if (
+        order?.priceRecovery?.state !== 'REPLACED'
+        || !order?.priceRecovery?.replacementOrderId
+    ) {
+        return order;
+    }
+
+    const replacement = await Order.findOne({
+        _id: order.priceRecovery.replacementOrderId,
+        userId: order.userId,
+    })
+        .populate('productId', 'name basePrice minQty maxQty executionType')
+        .populate('userId', 'name email');
+
+    return replacement || order;
+};
+
 const listOrdersForUser = async (userId, { page = 1, limit = 20 } = {}) => {
     const skip = (page - 1) * limit;
+    const filter = { userId, ...customerVisibleOrderFilter };
     const [orders, total] = await Promise.all([
-        Order.find({ userId })
+        Order.find(filter)
             .sort({ createdAt: -1 })
             .skip(skip)
             .limit(limit)
             .populate('productId', 'name basePrice executionType'),
-        Order.countDocuments({ userId }),
+        Order.countDocuments(filter),
     ]);
     const ordersWithDelivery = await attachDeliveryMetadata(orders);
     const ordersWithReviews = await attachReviewMetadata(ordersWithDelivery, userId);
@@ -1542,13 +1871,15 @@ const getOrderById = async (orderId, userId = null) => {
         .populate('userId', 'name email');
 
     if (!order) throw new NotFoundError('Order');
-    const orderWithDelivery = await attachDeliveryMetadata(order);
+    const customerVisibleOrder = userId ? await resolveCustomerVisibleOrder(order) : order;
+    const orderWithDelivery = await attachDeliveryMetadata(customerVisibleOrder);
     const orderWithReview = userId ? await attachReviewMetadata(orderWithDelivery, userId) : orderWithDelivery;
     return userId ? sanitizeOrderForCustomer(orderWithReview) : orderWithDelivery;
 };
 
 module.exports = {
     createOrder,
+    createPendingTamaraOrder,
     quoteOrder,
     calculateOrderPricing,
     markOrderAsFailed,

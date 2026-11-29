@@ -21,6 +21,7 @@ router.get('/file', catchAsync(async (req, res) => {
 
     res.set('Cache-Control', 'private, no-store');
     res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Security-Policy', 'sandbox');
     res.set('Content-Type', contentType);
     res.set('Content-Disposition', `${disposition}; filename="${path.basename(file.filename).replace(/"/g, '')}"`);
     res.sendFile(file.absolutePath);

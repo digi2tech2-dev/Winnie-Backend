@@ -17,6 +17,14 @@ const paymentSchema = new mongoose.Schema(
             index: true,
         },
 
+        // Present only for a direct order payment. Wallet top-ups intentionally
+        // leave this null so they can never be mistaken for an order charge.
+        orderId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'Order',
+            default: null,
+        },
+
         purpose: {
             type: String,
             enum: Object.values(PAYMENT_PURPOSES),
@@ -115,6 +123,37 @@ const paymentSchema = new mongoose.Schema(
             default: null,
         },
 
+        // A durable one-way claim before creating an externally hosted
+        // checkout. A network timeout is deliberately ambiguous: it must be
+        // reconciled, never blindly retried into a second payment session.
+        checkoutCreationState: {
+            type: String,
+            enum: ['UNCLAIMED', 'CLAIMED', 'CREATED', 'AMBIGUOUS'],
+            default: 'UNCLAIMED',
+            index: true,
+        },
+        checkoutCreationClaimedAt: {
+            type: Date,
+            default: null,
+        },
+        checkoutCreationOwner: {
+            type: String,
+            default: null,
+            select: false,
+        },
+
+        // Settlement is separate from checkout creation. It guards the
+        // one-way Tamara capture/cancel/refund calls made by reconciliation.
+        settlementState: {
+            type: String,
+            enum: ['UNCLAIMED', 'CLAIMED', 'CAPTURED', 'CANCELED', 'REFUNDED', 'AMBIGUOUS'],
+            default: 'UNCLAIMED',
+            index: true,
+        },
+        settlementClaimedAt: { type: Date, default: null },
+        settlementOwner: { type: String, default: null, select: false },
+        settledAt: { type: Date, default: null },
+
         returnUrl: {
             type: String,
             trim: true,
@@ -182,6 +221,20 @@ const paymentSchema = new mongoose.Schema(
             trim: true,
             default: null,
         },
+
+        // Checkout-scoped address snapshot. It is not copied into the user
+        // profile and is used only for the payment provider/order audit trail.
+        shippingAddress: {
+            firstName: { type: String, trim: true, default: null },
+            lastName: { type: String, trim: true, default: null },
+            line1: { type: String, trim: true, default: null },
+            line2: { type: String, trim: true, default: null },
+            city: { type: String, trim: true, default: null },
+            region: { type: String, trim: true, default: null },
+            postalCode: { type: String, trim: true, default: null },
+            countryCode: { type: String, trim: true, uppercase: true, default: null },
+            phone: { type: String, trim: true, default: null },
+        },
     },
     {
         timestamps: true,
@@ -190,6 +243,13 @@ const paymentSchema = new mongoose.Schema(
 
 paymentSchema.index({ userId: 1, createdAt: -1 });
 paymentSchema.index({ status: 1, createdAt: -1 });
+paymentSchema.index(
+    { orderId: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { orderId: { $type: 'objectId' } },
+    }
+);
 paymentSchema.index(
     { gateway: 1, gatewayPaymentId: 1 },
     {

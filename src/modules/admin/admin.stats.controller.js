@@ -114,7 +114,14 @@ const getOrderSummary = async (range) => {
         updatedAt: { $gte: range.fromDate, $lt: range.toExclusive },
     };
     const followUpMatch = {
-        status: { $in: [ORDER_STATUS.PENDING, ORDER_STATUS.PROCESSING, ORDER_STATUS.MANUAL_REVIEW] },
+        status: {
+            $in: [
+                ORDER_STATUS.PENDING_PAYMENT,
+                ORDER_STATUS.PENDING,
+                ORDER_STATUS.PROCESSING,
+                ORDER_STATUS.MANUAL_REVIEW,
+            ],
+        },
         createdAt: { $gte: range.fromDate, $lt: range.toExclusive },
     };
 
@@ -351,6 +358,7 @@ const getDashboardStats = catchAsync(async (req, res) => {
                                                 $in: [
                                                     '$status',
                                                     [
+                                                        ORDER_STATUS.PENDING_PAYMENT,
                                                         ORDER_STATUS.PENDING,
                                                         ORDER_STATUS.PROCESSING,
                                                         ORDER_STATUS.MANUAL_REVIEW,

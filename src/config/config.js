@@ -1,5 +1,7 @@
 'use strict';
 
+const { parseTamaraMarkets } = require('../modules/payments/tamara/tamara.market');
+
 /**
  * Centralized application configuration.
  * All environment variable access should go through this file.
@@ -129,6 +131,27 @@ const config = {
                 `${process.env.APP_URL || `http://localhost:${process.env.PORT || 5000}`}/api/webhooks/payments/ziina`,
             webhookSecret: process.env.ZIINA_WEBHOOK_SECRET,
         },
+        // Direct order payments only. This remains deliberately disabled until
+        // sandbox validation, webhook verification, and release approval pass.
+        // No Tamara value is ever exposed to the browser.
+        tamara: {
+            enabled: process.env.TAMARA_ENABLED === 'true',
+            env: (process.env.TAMARA_ENV || 'sandbox').toLowerCase(),
+            // One exact settlement currency per enabled checkout country.
+            // Current merchant approval is UAE only; add a market only after
+            // Tamara has enabled it for the production merchant account.
+            markets: parseTamaraMarkets(process.env.TAMARA_MARKETS),
+            apiBaseUrl: process.env.TAMARA_API_BASE_URL,
+            apiToken: process.env.TAMARA_API_TOKEN,
+            notificationToken: process.env.TAMARA_NOTIFICATION_TOKEN,
+            returnUrl: process.env.TAMARA_RETURN_URL ||
+                `${process.env.FRONTEND_URL || 'http://localhost:5173'}/payment/tamara/return`,
+            cancelUrl: process.env.TAMARA_CANCEL_URL ||
+                `${process.env.FRONTEND_URL || 'http://localhost:5173'}/payment/tamara/cancel`,
+            webhookUrl: process.env.TAMARA_WEBHOOK_URL ||
+                `${process.env.APP_URL || `http://localhost:${process.env.PORT || 5000}`}/api/webhooks/payments/tamara`,
+            timeoutMs: parseInt(process.env.TAMARA_TIMEOUT_MS || '10000', 10) || 10000,
+        },
     },
 
     providerCredentials: {
@@ -153,6 +176,11 @@ const config = {
                 : parseFloat(process.env.FAZERCARDS_CODE_DELIVERY_MAX_ORDER_USD),
             webhookEnabled: process.env.FAZERCARDS_WEBHOOK_ENABLED === 'true',
             webhookSecret: process.env.FAZERCARDS_WEBHOOK_SECRET || '',
+            // Explicit opt-in: recovery never runs merely because the provider
+            // is enabled. Operations must deliberately enable it after review.
+            recoveryEnabled: process.env.FAZERCARDS_RECOVERY_ENABLED === 'true',
+            recoveryBatchSize: Math.min(200, Math.max(1, parseInt(process.env.FAZERCARDS_RECOVERY_BATCH_SIZE || '25', 10) || 25)),
+            recoveryLeaseMs: Math.min(30 * 60 * 1000, Math.max(30 * 1000, parseInt(process.env.FAZERCARDS_RECOVERY_LEASE_MS || '300000', 10) || 300000)),
             steamGiftsIndexMaxResults: process.env.FAZERCARDS_STEAM_GIFTS_INDEX_MAX_RESULTS === undefined
                 ? null
                 : parseInt(process.env.FAZERCARDS_STEAM_GIFTS_INDEX_MAX_RESULTS, 10),

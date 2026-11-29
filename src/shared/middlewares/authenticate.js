@@ -40,6 +40,10 @@ const authenticate = catchAsync(async (req, res, next) => {
         throw new AuthenticationError('The user belonging to this token no longer exists.');
     }
 
+    if (!Number.isInteger(decoded.v) || decoded.v !== Number(currentUser.authVersion || 0)) {
+        throw new AuthenticationError('Your session has expired. Please log in again.');
+    }
+
     if (currentUser.blockedAt) {
         throw new UserBlockedError();
     }

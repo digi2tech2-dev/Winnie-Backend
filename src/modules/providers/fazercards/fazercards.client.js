@@ -198,6 +198,7 @@ class FazerCardsClient {
         this.http = axios.create({
             baseURL: resolvedBaseUrl,
             timeout: Number.isFinite(resolvedTimeout) && resolvedTimeout > 0 ? resolvedTimeout : 20_000,
+            maxRedirects: 0,
             headers: {
                 'X-API-Key': resolvedApiKey,
                 Accept: 'application/json',

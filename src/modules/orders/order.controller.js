@@ -1,13 +1,17 @@
 'use strict';
 
 const orderService = require('./order.service');
+const { createTamaraOrderCheckout } = require('../payments/tamara/tamara.orderCheckout.service');
+const { getTamaraConfig } = require('../payments/tamara/tamara.client');
+const config = require('../../config/config');
+const { assertTamaraMarketEligibility } = require('../payments/tamara/tamara.market');
 const { sendSuccess, sendCreated, sendPaginated } = require('../../shared/utils/apiResponse');
 const catchAsync = require('../../shared/utils/catchAsync');
 
 // ── Customer Endpoints ────────────────────────────────────────────────────────
 
 const createOrder = catchAsync(async (req, res) => {
-    const { productId, quantity, orderFieldsValues, dynamicData, link, target } = req.body;
+    const { productId, quantity, quoteId, orderFieldsValues, dynamicData, link, target } = req.body;
     const customerInput = req.validatedDynamicInput || null;
 
     // Merge top-level link/target into orderFieldsValues so they always
@@ -34,6 +38,8 @@ const createOrder = catchAsync(async (req, res) => {
         idempotencyKey,
         orderFieldsValues: finalFields,
         customerInput,
+        quoteId,
+        requireQuoteConsent: req.user.role === 'CUSTOMER',
         auditContext,
     });
 
@@ -52,6 +58,50 @@ const quoteOrder = catchAsync(async (req, res) => {
     });
 
     sendSuccess(res, quote, 'Order quote calculated successfully.');
+});
+
+const quoteTamaraOrder = catchAsync(async (req, res) => {
+    // Do not advertise a payment method whose server credentials are absent.
+    getTamaraConfig();
+    const countryCode = String(req.body.countryCode || 'AE').trim().toUpperCase();
+    const configuredMarket = config.payments.tamara.markets.find((market) => market.countryCode === countryCode);
+    const market = assertTamaraMarketEligibility({
+        markets: config.payments.tamara.markets,
+        countryCode,
+        currency: configuredMarket?.currency,
+    });
+    const quote = await orderService.quoteOrder({
+        userId: req.user._id,
+        productId: req.body.productId,
+        quantity: parseInt(req.body.quantity, 10),
+        settlementCurrency: market.currency,
+        paymentMethod: 'TAMARA',
+    });
+    sendSuccess(res, quote, 'Tamara order quote calculated successfully.');
+});
+
+const createTamaraCheckout = catchAsync(async (req, res) => {
+    const mergedFields = { ...req.body.dynamicData, ...req.body.orderFieldsValues };
+    const result = await createTamaraOrderCheckout({
+        userId: req.user._id,
+        productId: req.body.productId,
+        quantity: req.body.quantity,
+        quoteId: req.body.quoteId,
+        orderFieldsValues: Object.keys(mergedFields).length ? mergedFields : null,
+        shippingAddress: req.body.shippingAddress,
+        locale: req.body.locale || 'ar_SA',
+        isMobile: req.body.isMobile === true,
+        idempotencyKey: req.get('Idempotency-Key') || req.body.idempotencyKey || null,
+        auditContext: {
+            actorId: req.user._id,
+            actorRole: req.user.role,
+            ipAddress: req.ip ?? null,
+            userAgent: req.get('User-Agent') ?? null,
+        },
+    });
+
+    const respond = result.idempotent ? sendSuccess : sendCreated;
+    respond(res, result, result.idempotent ? 'Tamara checkout already exists.' : 'Tamara checkout created.');
 });
 
 const getMyOrders = catchAsync(async (req, res) => {
@@ -111,6 +161,8 @@ const completeOrder = catchAsync(async (req, res) => {
 module.exports = {
     createOrder,
     quoteOrder,
+    quoteTamaraOrder,
+    createTamaraCheckout,
     getMyOrders,
     getMyOrder,
     revealDeliveredCodes,

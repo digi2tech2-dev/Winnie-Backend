@@ -2,6 +2,7 @@
 
 const webhookService = require('./payment.webhook.service');
 const paymentService = require('./payment.service');
+const { processTamaraWebhook } = require('./tamara/tamara.webhook.service');
 const catchAsync = require('../../shared/utils/catchAsync');
 const { sendSuccess } = require('../../shared/utils/apiResponse');
 
@@ -84,8 +85,21 @@ const handleZiinaWebhook = catchAsync(async (req, res) => {
     }, 'Payment webhook accepted.');
 });
 
+const handleTamaraWebhook = catchAsync(async (req, res) => {
+    const result = await processTamaraWebhook({
+        payload: req.body || {}, headers: req.headers || {}, query: req.query || {}, rawBody: req.rawBody || null,
+    });
+    sendSuccess(res, {
+        accepted: true,
+        duplicate: Boolean(result.duplicate),
+        unmatched: Boolean(result.unmatched),
+        event: { id: result.event?._id?.toString?.() || null, status: result.event?.status || null },
+    }, 'Tamara webhook accepted.');
+});
+
 module.exports = {
     handleNetworkWebhook,
     handlePaymentoWebhook,
     handleZiinaWebhook,
+    handleTamaraWebhook,
 };

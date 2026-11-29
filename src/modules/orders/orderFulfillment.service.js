@@ -20,10 +20,12 @@
  */
 
 const mongoose = require('mongoose');
-const { Order, ORDER_STATUS, MAX_RETRY_COUNT, ORDER_EXECUTION_TYPES } = require('../orders/order.model');
+const { Order, ORDER_STATUS, ORDER_PAYMENT_METHODS, MAX_RETRY_COUNT, ORDER_EXECUTION_TYPES } = require('../orders/order.model');
 const { getExternalProductId } = require('../products/product.service');
 const { ProviderProduct, FULFILLMENT_MODES } = require('../providers/providerProduct.model');
 const { PROVIDER_CODES } = require('../providers/provider.constants');
+const { getLivePrice } = require('../providers/providerPriceCache');
+const { applyLiveProviderPrice } = require('../providers/providerProductSync.service');
 const config = require('../../config/config');
 const { refundWalletAtomic } = require('../wallet/wallet.service');
 const {
@@ -41,6 +43,7 @@ const {
     ACTOR_ROLES,
 } = require('../audit/audit.constants');
 const { toInternalStatus, isTerminal, requiresRefund } = require('../providers/statusMapper');
+const { compare } = require('../../shared/utils/decimalPrecision');
 const {
     notifyOrderCompleted,
     notifyOrderFailed,
@@ -48,7 +51,14 @@ const {
     notifyOrderRefunded,
 } = require('../notifications/notification.events');
 const fazerCardsContracts = require('../providers/fazercards/fazercardsContracts');
+const { FAZER_CARDS_OUTCOMES, classifyFazerCardsOutcome } = require('../providers/fazercards/fazercardsOutcome.service');
+const {
+    claimFazerCardsPlacement,
+    markFazerCardsPlacementSubmitted,
+    markFazerCardsPlacementOutcome,
+} = require('../providers/fazercards/fazercardsPlacement.service');
 const { storeDeliveredCodesForOrder, sanitizeProviderCodePayload } = require('../providers/fazercards/fazercardsDelivery.service');
+const { storeLubanDeliveredCodes } = require('../providers/lubanPlay/lubanPlayDelivery.service');
 const xenaService = require('../providers/xena/xena.service');
 const {
     XenaConnection,
@@ -73,6 +83,11 @@ const {
  * @returns {Promise<boolean>} true if refund was applied, false if already refunded
  */
 const refundFailedOrder = async (order, notificationContext = {}) => {
+    // Tamara is a direct external order payment, not wallet top-up. Its
+    // cancellation/refund is handled by Tamara settlement reconciliation; a
+    // provider failure must never create wallet credit for this order.
+    if (order?.paymentMethod !== ORDER_PAYMENT_METHODS.WALLET) return false;
+
     const session = await mongoose.startSession();
     try {
         session.startTransaction({
@@ -196,13 +211,15 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
             },
         });
 
-        notifyOrderRefunded(order, {
-            refundAmount: totalRefund,
-            currency: order.currency,
-            source: notificationContext.source || 'provider_failure',
-            reason: notificationContext.reason || 'PROVIDER_ORDER_FAILED',
-            providerRejected: notificationContext.providerRejected === true,
-        });
+        if (notificationContext.suppressNotifications !== true) {
+            notifyOrderRefunded(order, {
+                refundAmount: totalRefund,
+                currency: order.currency,
+                source: notificationContext.source || 'provider_failure',
+                reason: notificationContext.reason || 'PROVIDER_ORDER_FAILED',
+                providerRejected: notificationContext.providerRejected === true,
+            });
+        }
 
         return true;
 
@@ -270,14 +287,278 @@ const buildProviderParams = (order, product, providerProduct) => {
     return mapped;
 };
 
+// Luban's top-up endpoint has a named player_id contract.  The generic
+// single-field fallback above is useful for legacy providers, but it must not
+// reinterpret an unrelated value (for example server_id) as a player ID.
+const buildLubanProviderParams = (order, product, providerProduct) => {
+    const values = order.customerInput?.values ?? {};
+    const mapped = applyProviderMapping(values, _plainMapping(product?.providerMapping));
+    if (_firstPresent(mapped.player_id, mapped.playerId) !== undefined) return mapped;
+
+    const explicitFieldKey = _extractSingleProviderParamKey(providerProduct);
+    const playerId = _firstPresent(
+        mapped.account_id,
+        mapped.user_id,
+        mapped.uid,
+        mapped.userId,
+        values.player_id,
+        values.playerId,
+        values.account_id,
+        values.user_id,
+        values.uid,
+        values.userId,
+        explicitFieldKey ? values[explicitFieldKey] : undefined,
+    );
+    if (playerId !== undefined) mapped.playerId = playerId;
+    return mapped;
+};
+
 const normalizeProviderCode = (value) => String(value || '').trim().toUpperCase();
 
 const normalizeProviderSlug = (value) => String(value || '').trim().toLowerCase();
 
 const CANONICAL_B2B_ADAPTER_TYPE = 'canonical-b2b';
+const LUBAN_PLAY_ADAPTER_TYPE = 'luban-play';
+const KANZCOINS_PROVIDER_SLUG = 'kanzcoins';
+const KANZ_PRICE_REJECTION_HTTP_STATUS = 422;
+const KANZ_PRICE_REJECTION_CODE = 114;
+const KANZ_PRICE_REFRESH_MAX_ATTEMPTS = 3;
+const KANZ_PRICE_REFRESH_DELAYS_MS = [250, 500];
 
 const isCanonicalB2BProvider = (providerDoc = null) => (
     providerDoc?.adapterType === CANONICAL_B2B_ADAPTER_TYPE
+);
+
+const isKanzcoinsProvider = (providerDoc = null) => (
+    isCanonicalB2BProvider(providerDoc)
+    && normalizeProviderSlug(providerDoc?.slug) === KANZCOINS_PROVIDER_SLUG
+);
+
+const isKanzPriceChangeRejection = (result = {}, providerDoc = null, order = {}) => (
+    isKanzcoinsProvider(providerDoc)
+    && order?.source === 'web'
+    && order?.priceRecovery?.originalOrderId == null
+    && !result?.providerOrderId
+    && Number(result?.rawResponse?.httpStatus) === KANZ_PRICE_REJECTION_HTTP_STATUS
+    && Number(result?.rawResponse?.code) === KANZ_PRICE_REJECTION_CODE
+    && /supplier price changed during final validation|provider has increased the price for this service/i
+        .test(String(result?.errorMessage || result?.rawResponse?.message || ''))
+);
+
+const waitForKanzCatalogPropagation = (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs));
+
+/**
+ * Kanz returns 422/114 before it creates an upstream order, after scheduling
+ * its own catalog update. Re-read its catalog briefly to obtain that newly
+ * published price before a single, fresh local checkout is attempted.
+ */
+const refreshKanzPriceAfterRejection = async ({ order, product, providerProduct, adapter }) => {
+    if (!product?.provider || !providerProduct?.externalProductId || typeof adapter?.getProducts !== 'function') {
+        return null;
+    }
+
+    const observedBeforeRejection = String(providerProduct.rawPrice ?? '');
+    for (let attempt = 0; attempt < KANZ_PRICE_REFRESH_MAX_ATTEMPTS; attempt += 1) {
+        try {
+            const livePrice = await getLivePrice(
+                String(product.provider),
+                providerProduct.externalProductId,
+                adapter,
+                { forceRefresh: true }
+            );
+            if (livePrice != null && compare(String(livePrice), observedBeforeRejection) !== 0) {
+                await applyLiveProviderPrice({
+                    providerProductId: providerProduct._id,
+                    rawPrice: livePrice,
+                });
+                return String(livePrice);
+            }
+        } catch (error) {
+            // The original rejection remains a normal failed-and-refunded
+            // order if Kanz's refreshed catalog cannot be read safely.
+            console.warn(
+                `[Fulfillment] Kanz price refresh failed for order ${order._id}: ${error.message}`
+            );
+        }
+
+        const delayMs = KANZ_PRICE_REFRESH_DELAYS_MS[attempt];
+        if (delayMs) await waitForKanzCatalogPropagation(delayMs);
+    }
+    return null;
+};
+
+const attemptKanzPriceRecovery = async ({
+    order,
+    result,
+    product,
+    providerProduct,
+    adapter,
+    providerIdempotencyKey,
+    auditContext,
+    actorId,
+    actorRole,
+    ipAddress,
+    userAgent,
+}) => {
+    const refreshedProviderPrice = await refreshKanzPriceAfterRejection({
+        order,
+        product,
+        providerProduct,
+        adapter,
+    });
+    if (!refreshedProviderPrice) return null;
+
+    const now = new Date();
+    const failedOrder = await Order.findOneAndUpdate({
+        _id: order._id,
+        status: ORDER_STATUS.PROCESSING,
+        providerOrderId: { $in: [null, ''] },
+        providerIdempotencyKey: providerIdempotencyKey || order.providerIdempotencyKey,
+    }, {
+        $set: {
+            status: ORDER_STATUS.FAILED,
+            ...buildProviderResultUpdate({
+                ...result,
+                providerErrorCode: 'KANZ_PRICE_REQUOTED',
+                providerErrorMessage: 'Kanz updated the supplier price; a replacement checkout is being created.',
+            }),
+            rejectionReason: 'Supplier price changed; checkout is being repriced automatically.',
+            failedAt: now,
+            lastCheckedAt: now,
+            priceRecovery: {
+                state: 'REFRESHED',
+                refreshedProviderPrice,
+                detectedAt: now,
+            },
+        },
+    }, { new: true });
+    if (!failedOrder) return null;
+
+    createAuditLog({
+        actorId,
+        actorRole,
+        ipAddress,
+        userAgent,
+        action: PROVIDER_ACTIONS.ORDER_PLACE_FAILED,
+        entityType: ENTITY_TYPES.ORDER,
+        entityId: order._id,
+        metadata: {
+            orderId: order._id.toString(),
+            providerStatus: result.providerStatus,
+            reason: 'KANZ_PRICE_REQUOTED',
+            refreshedProviderPrice,
+        },
+    });
+
+    let refundIssued;
+    try {
+        refundIssued = await refundFailedOrder(failedOrder, {
+            source: 'kanz_price_recovery',
+            reason: 'KANZ_PRICE_REQUOTED',
+            providerRejected: true,
+            suppressNotifications: true,
+        });
+    } catch (error) {
+        console.error(`[Fulfillment] Failed to refund Kanz price-change order ${order._id}:`, error.message);
+        return null;
+    }
+    if (!refundIssued) return null;
+
+    try {
+        // Lazy require keeps the existing order-service <-> fulfillment-service
+        // boundary free of a top-level cycle.
+        const { createOrder } = require('./order.service');
+        const customerInput = failedOrder.customerInput?.toObject
+            ? failedOrder.customerInput.toObject()
+            : failedOrder.customerInput;
+        const retry = await createOrder({
+            userId: failedOrder.userId,
+            productId: failedOrder.productId,
+            quantity: failedOrder.quantity,
+            idempotencyKey: `kanz-price-recovery:${failedOrder._id}`,
+            auditContext,
+            customerInput,
+            provider: adapter,
+            source: failedOrder.source,
+            apiKeyPrefix: failedOrder.apiKeyPrefix,
+            externalOrderId: null,
+            priceRecovery: {
+                originalOrderId: failedOrder._id,
+                attempt: 1,
+                refreshedProviderPrice,
+            },
+            suppressNotifications: true,
+        });
+
+        await Order.updateOne({ _id: failedOrder._id }, {
+            $set: {
+                priceRecovery: {
+                    state: 'REPLACED',
+                    refreshedProviderPrice,
+                    replacementOrderId: retry.order._id,
+                    replacedAt: new Date(),
+                },
+            },
+        });
+
+        return {
+            order: retry.order,
+            placed: false,
+            refunded: true,
+            replacementOrderId: retry.order._id,
+        };
+    } catch (error) {
+        const insufficientFunds = error?.code === 'INSUFFICIENT_FUNDS';
+        await Order.updateOne({ _id: failedOrder._id }, {
+            $set: {
+                priceRecovery: {
+                    state: 'REFUND_ONLY',
+                    refreshedProviderPrice,
+                    retryErrorCode: error?.code || null,
+                    retryFailedAt: new Date(),
+                },
+                rejectionReason: insufficientFunds
+                    ? 'Wallet balance is insufficient at the current supplier price.'
+                    : 'The supplier price changed and the replacement checkout could not be created.',
+            },
+        });
+        const notificationOrder = await Order.findById(failedOrder._id);
+        notifyOrderFailed(notificationOrder, {
+            source: 'kanz_price_recovery',
+            reason: insufficientFunds ? 'INSUFFICIENT_FUNDS_CURRENT_PRICE' : 'KANZ_PRICE_RECOVERY_FAILED',
+            notifyUser: true,
+        });
+        return {
+            order: notificationOrder,
+            placed: false,
+            refunded: true,
+        };
+    }
+};
+
+const isLubanPlayProvider = (providerDoc = null, order = {}) => {
+    if (normalizeProviderSlug(providerDoc?.adapterType) === LUBAN_PLAY_ADAPTER_TYPE) return true;
+    const candidates = [
+        providerDoc?.providerCode,
+        providerDoc?.slug,
+        order?.providerCode,
+        order?.productId?.providerCode,
+    ].map(normalizeProviderCode).map((value) => value.replace(/[-\s]+/g, '_'));
+    return candidates.includes(PROVIDER_CODES.LUBAN_PLAY);
+};
+
+const buildLubanProviderIdempotencyKey = (order) => `provider:luban-play:${String(order._id)}`;
+const buildLubanClientReference = (order) => `winnie-lp-${String(order._id)}`;
+// A placement with no supplier order ID cannot enter the normal polling path.
+// Do not let it remain in PROCESSING for the general 24-poll provider window:
+// after twelve reference lookups it needs an operator to correlate it safely.
+const LUBAN_PLACEMENT_MAX_RECOVERY_ATTEMPTS = 12;
+
+const hasLubanPlacementUncertainty = (order = {}) => (
+    order.status === ORDER_STATUS.PROCESSING
+    && !order.providerOrderId
+    && order.providerStatus === 'PLACEMENT_UNCERTAIN'
+    && order.providerIdempotencyKey === buildLubanProviderIdempotencyKey(order)
 );
 
 const buildCanonicalProviderIdempotencyKey = (order) => (
@@ -549,6 +830,10 @@ const isFazerCardsControlledAutoOrder = (product = {}, providerProduct = {}) => 
         && FAZER_CARDS_CONTROLLED_AUTO_FAMILIES.has(familyKey);
 };
 
+const isFazerCardsOrder = (product = {}, providerProduct = {}) => (
+    normalizeProviderCode(product?.providerCode || providerProduct?.providerCode) === PROVIDER_CODES.FAZER_CARDS
+);
+
 const getCodeDeliveryMaxOrderUsd = () => {
     const max = Number(config.providers.fazerCards.codeDeliveryMaxOrderUsd);
     return Number.isFinite(max) && max > 0 ? max : null;
@@ -631,6 +916,7 @@ const buildFazerCardsParsedOrderResult = ({
             ? (parsed.code || defaultErrorCode)
             : null,
         providerErrorMessage: parsed.warnings?.[0] || null,
+        outcome: parsed.outcome || null,
         rawResponse: sanitizeProviderCodePayload(data),
         errorMessage: parsed.warnings?.[0] || null,
     };
@@ -679,13 +965,13 @@ const placeFazerCardsControlledAutoOrder = async ({
     const telegramKind = familyKey === 'TELEGRAM'
         ? fazerCardsContracts.extractTelegramIdentifiers(providerProduct).kind
         : null;
-    const providerIdempotencyKey = familyKey === 'TELEGRAM'
+    const providerIdempotencyKey = order.providerIdempotencyKey || (familyKey === 'TELEGRAM'
         ? `fazercards:telegram-${telegramKind || 'unknown'}:${order._id.toString()}`
         : familyKey === 'STEAM_GIFTS'
             ? `fazercards:steam-gift:${order._id.toString()}`
             : familyKey === 'MANUAL_SERVICES'
                 ? `fazercards:manual-service:${order._id.toString()}`
-                : `fazercards:steam-topup:${order._id.toString()}`;
+                : `fazercards:steam-topup:${order._id.toString()}`);
 
     if (product.providerExecutionMode !== fazerCardsContracts.PROVIDER_EXECUTION_MODES.AUTO_PROVIDER) {
         return buildFazerCardsManualReviewResult({
@@ -699,6 +985,13 @@ const placeFazerCardsControlledAutoOrder = async ({
             providerIdempotencyKey,
             providerErrorCode: 'FAZERCARDS_PROVIDER_EXECUTION_DISABLED',
             providerErrorMessage: 'FazerCards provider execution is disabled for this product.',
+        });
+    }
+    if (['MISSING_CONFIRMED', 'EXPLICITLY_UNAVAILABLE'].includes(String(providerProduct.sourceAvailability || '').toUpperCase())) {
+        return buildFazerCardsManualReviewResult({
+            providerIdempotencyKey,
+            providerErrorCode: 'FAZERCARDS_SOURCE_UNAVAILABLE',
+            providerErrorMessage: providerProduct.sourceAvailabilityReason || 'FazerCards source availability is confirmed unavailable; placement is held for reconciliation.',
         });
     }
     if (product.providerExecutionBlocked === true || providerProduct.executionBlocked === true) {
@@ -901,10 +1194,14 @@ const placeFazerCardsControlledAutoOrder = async ({
             });
         }
 
-        return buildFazerCardsRejectedResult({
+        // The public contract does not establish that arbitrary 4xx responses
+        // are pre-creation rejections. Hold correlation for review instead of
+        // treating an undocumented stock/validation error as refund evidence.
+        return buildFazerCardsManualReviewResult({
             providerIdempotencyKey,
-            providerErrorCode: err.code || 'FAZERCARDS_CONTROLLED_ORDER_REJECTED',
-            providerErrorMessage: err.safeUpstreamMessage || err.message || 'FazerCards controlled order was rejected.',
+            providerRequestId: err.requestId || null,
+            providerErrorCode: err.code || 'FAZERCARDS_CONTROLLED_ORDER_UNKNOWN',
+            providerErrorMessage: 'FazerCards controlled order outcome is uncertain and requires manual review.',
             rawResponse: err.providerBody || { errorCode: err.code, message: err.safeUpstreamMessage || err.message },
         });
     }
@@ -938,7 +1235,7 @@ const placeFazerCardsCodeDeliveryOrder = async ({
     providerDoc = null,
 } = {}) => {
     const familyKey = String(providerProduct.familyKey || product.familyKey || '').trim().toUpperCase();
-    const providerIdempotencyKey = `fazercards:code-delivery:${order._id.toString()}`;
+    const providerIdempotencyKey = order.providerIdempotencyKey || `fazercards:code-delivery:${order._id.toString()}`;
     const unitCost = Number(providerProduct.costPrice ?? providerProduct.rawPrice);
     const quantity = Number(order.quantity || 1);
     const totalProviderCost = Number.isFinite(unitCost) && Number.isFinite(quantity)
@@ -957,6 +1254,13 @@ const placeFazerCardsCodeDeliveryOrder = async ({
             providerIdempotencyKey,
             providerErrorCode: 'FAZERCARDS_PROVIDER_EXECUTION_DISABLED',
             providerErrorMessage: 'FazerCards provider execution is disabled for this product.',
+        });
+    }
+    if (['MISSING_CONFIRMED', 'EXPLICITLY_UNAVAILABLE'].includes(String(providerProduct.sourceAvailability || '').toUpperCase())) {
+        return buildCodeDeliveryManualReviewResult({
+            providerIdempotencyKey,
+            providerErrorCode: 'FAZERCARDS_SOURCE_UNAVAILABLE',
+            providerErrorMessage: providerProduct.sourceAvailabilityReason || 'FazerCards source availability is confirmed unavailable; placement is held for reconciliation.',
         });
     }
     if (product.providerExecutionBlocked === true || providerProduct.executionBlocked === true) {
@@ -1108,10 +1412,14 @@ const placeFazerCardsCodeDeliveryOrder = async ({
             });
         }
 
-        return buildCodeDeliveryRejectedResult({
+        // No documented 4xx no-order-created contract exists for this family.
+        // A response that arrived after submission may still represent an
+        // accepted provider order, so it cannot authorize a wallet refund.
+        return buildCodeDeliveryManualReviewResult({
             providerIdempotencyKey,
-            providerErrorCode: err.code || 'FAZERCARDS_CODE_DELIVERY_REJECTED',
-            providerErrorMessage: err.safeUpstreamMessage || err.message || 'FazerCards code-delivery order was rejected.',
+            providerRequestId: err.requestId || null,
+            providerErrorCode: err.code || 'FAZERCARDS_CODE_DELIVERY_UNKNOWN',
+            providerErrorMessage: 'FazerCards code-delivery order outcome is uncertain and requires manual review.',
             rawResponse: err.providerBody || { errorCode: err.code, message: err.safeUpstreamMessage || err.message },
         });
     }
@@ -1144,6 +1452,7 @@ const placeFazerCardsCodeDeliveryOrder = async ({
         providerIdempotencyKey,
         providerErrorCode: parsed.status === fazerCardsContracts.PARSED_STATUSES.MANUAL_REVIEW ? (parsed.code || 'FAZERCARDS_CODE_DELIVERY_MANUAL_REVIEW') : null,
         providerErrorMessage: parsed.warnings?.[0] || null,
+        outcome: parsed.outcome || null,
         rawResponse: {
             ...sanitizeProviderCodePayload(data),
             deliveredCodeCount: codeStorage.deliveredCodeCount,
@@ -1206,6 +1515,7 @@ const buildProviderResultUpdate = (result = {}) => {
         'providerErrorCode',
         'providerErrorMessage',
         'providerTargetSnapshot',
+        'retryCount',
     ]) {
         if (result[key] !== undefined) {
             update[key] = result[key];
@@ -1369,6 +1679,166 @@ const recoverCanonicalUncertainPlacement = async (order, adapter, { countRetry =
     }
 };
 
+const getLubanOrderKind = (providerProduct = {}) => (
+    providerProduct?.rawPayload?.lubanKind === 'topup' ? 'topup' : 'giftcard'
+);
+
+const lubanText = (value) => String(value ?? '').trim();
+
+// This is deliberately local, deterministic validation.  It runs before the
+// durable dispatch marker and before the adapter can call axios, so a missing
+// mapped player ID is recorded as a proven no-dispatch failure rather than an
+// ambiguous supplier outcome.  Never include the player ID itself in this
+// diagnostic: customerInput remains the controlled source for that value.
+const validateLubanPlacementPreflight = ({ order, providerProduct, params, clientReference }) => {
+    const raw = providerProduct?.rawPayload || {};
+    const kind = raw.lubanKind;
+    const quantity = Number(order.quantity);
+    const maxQuantity = kind === 'giftcard' ? 50 : kind === 'topup' ? 20 : 0;
+    const playerId = params?.player_id ?? params?.playerId;
+    const serverId = params?.server_id ?? params?.serverId;
+    const diagnostic = {
+        phase: 'pre_dispatch_validated',
+        kind: kind || null,
+        clientReference,
+        quantity: Number.isSafeInteger(quantity) ? quantity : null,
+        gameId: kind === 'topup' && lubanText(raw.game_id) ? String(raw.game_id) : null,
+        packageId: kind === 'topup' && lubanText(raw.package_id) ? String(raw.package_id) : null,
+        productId: kind === 'giftcard' && lubanText(raw.product_id) ? String(raw.product_id) : null,
+        playerIdPresent: kind === 'topup' ? Boolean(lubanText(playerId)) : null,
+        serverIdPresent: kind === 'topup' ? Boolean(lubanText(serverId)) : null,
+    };
+
+    let errorMessage = null;
+    if (!clientReference) errorMessage = '[LubanPlay] stable client_reference is required';
+    else if (!['giftcard', 'topup'].includes(kind)) errorMessage = '[LubanPlay] provider product kind is unsupported';
+    else if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > maxQuantity) errorMessage = '[LubanPlay] quantity is outside the documented range';
+    else if (kind === 'giftcard' && !diagnostic.productId) errorMessage = '[LubanPlay] product_id is required for gift cards';
+    else if (kind === 'topup' && !diagnostic.gameId) errorMessage = '[LubanPlay] game_id is required for game top-ups';
+    else if (kind === 'topup' && !diagnostic.packageId) errorMessage = '[LubanPlay] package_id is required for game top-ups';
+    else if (kind === 'topup' && !diagnostic.playerIdPresent) errorMessage = '[LubanPlay] player_id is required for game top-ups';
+
+    return errorMessage
+        ? { valid: false, errorMessage, diagnostic: { ...diagnostic, phase: 'pre_dispatch_rejected' } }
+        : { valid: true, diagnostic };
+};
+
+const buildLubanUncertaintyRawResponse = (order, recovery) => ({
+    placement: 'uncertain',
+    clientReference: buildLubanClientReference(order),
+    recovery,
+    // Recovery evidence must never replace the original local validation and
+    // dispatch marker.  This is essential when a supplier says "not found".
+    placementDiagnostic: order.providerRawResponse?.placementDiagnostic
+        ?? order.providerRawResponse
+        ?? null,
+});
+
+const claimLubanPlacementAttempt = async (order, providerProduct, placementDiagnostic) => {
+    const providerIdempotencyKey = buildLubanProviderIdempotencyKey(order);
+    const clientReference = buildLubanClientReference(order);
+    const claimed = await Order.findOneAndUpdate(
+        {
+            _id: order._id,
+            status: ORDER_STATUS.PROCESSING,
+            providerOrderId: { $in: [null, ''] },
+            providerIdempotencyKey: { $in: [null, ''] },
+        },
+        {
+            $set: {
+                providerIdempotencyKey,
+                providerStatus: 'PLACEMENT_UNCERTAIN',
+                providerRawResponse: {
+                    placement: 'pre_dispatch_validated',
+                    clientReference,
+                    kind: getLubanOrderKind(providerProduct),
+                    placementDiagnostic,
+                },
+                lastCheckedAt: new Date(),
+            },
+        },
+        { new: true }
+    );
+    return { claimed, current: claimed ? null : await Order.findById(order._id), clientReference, providerIdempotencyKey };
+};
+
+// The last durable write before calling the adapter.  A crash after this point
+// is intentionally treated as ambiguous, even though it may have occurred
+// before bytes reached the supplier; that conservative uncertainty prevents a
+// second create request.
+const markLubanPlacementDispatching = async (order) => Order.findOneAndUpdate({
+    _id: order._id,
+    status: ORDER_STATUS.PROCESSING,
+    providerOrderId: { $in: [null, ''] },
+    providerIdempotencyKey: order.providerIdempotencyKey || buildLubanProviderIdempotencyKey(order),
+}, {
+    $set: {
+        providerStatus: 'PLACEMENT_UNCERTAIN',
+        providerRawResponse: {
+            placement: 'dispatching',
+            clientReference: buildLubanClientReference(order),
+            placementDiagnostic: order.providerRawResponse?.placementDiagnostic
+                ?? order.providerRawResponse
+                ?? null,
+        },
+        lastCheckedAt: new Date(),
+    },
+}, { new: true });
+
+const deferLubanPlacementRecovery = async (order, { countRetry = false, recovery = 'lookup_failed', forceManualReview = false } = {}) => {
+    const retryCount = Number(order.retryCount || 0) + (countRetry ? 1 : 0);
+    const statusResult = {
+        providerOrderId: null,
+        providerStatus: 'PLACEMENT_UNCERTAIN',
+        providerIdempotencyKey: order.providerIdempotencyKey || buildLubanProviderIdempotencyKey(order),
+        rawResponse: buildLubanUncertaintyRawResponse(order, recovery),
+        errorMessage: null,
+    };
+    if (forceManualReview || (countRetry && retryCount >= LUBAN_PLACEMENT_MAX_RECOVERY_ATTEMPTS)) {
+        const reviewOrder = await moveOrderToManualReview(order, { ...statusResult, retryCount }, {
+            reason: 'LUBAN_PLAY_PLACEMENT_UNRESOLVED',
+        });
+        return { action: 'manualReview', order: reviewOrder };
+    }
+    const deferred = await Order.findByIdAndUpdate(order._id, {
+        $set: {
+            status: ORDER_STATUS.PROCESSING,
+            ...buildProviderResultUpdate(statusResult),
+            retryCount,
+            lastCheckedAt: new Date(),
+        },
+    }, { new: true });
+    return { action: 'pending', order: deferred };
+};
+
+// Once the durable claim exists, this function is the only automated route:
+// query the supplier's documented client_reference; never send a replacement
+// create-order request and never issue a refund for an unknown outcome.
+const recoverLubanUncertainPlacement = async (order, adapter, providerProduct, { countRetry = false } = {}) => {
+    if (typeof adapter?.checkOrderByReference !== 'function') {
+        return deferLubanPlacementRecovery(order, { countRetry, recovery: 'unsupported' });
+    }
+    try {
+        const result = await adapter.checkOrderByReference(buildLubanClientReference(order), getLubanOrderKind(providerProduct));
+        if (!result?.found || !result.providerOrderId) {
+            return deferLubanPlacementRecovery(order, { countRetry, recovery: 'not_found' });
+        }
+        const recoveredOrder = await Order.findByIdAndUpdate(order._id, {
+            $set: {
+                ...buildProviderResultUpdate(result),
+                lastCheckedAt: new Date(),
+            },
+        }, { new: true });
+        if (!countRetry && toInternalStatus(result.providerStatus) === ORDER_STATUS.PROCESSING) {
+            return { action: 'pending', order: recoveredOrder };
+        }
+        const processed = await processOrderStatusResult(recoveredOrder, result);
+        return { ...processed, order: await Order.findById(order._id) };
+    } catch (_) {
+        return deferLubanPlacementRecovery(order, { countRetry, recovery: 'lookup_failed' });
+    }
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // EXECUTE ORDER (called immediately after createOrder commits)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1460,6 +1930,35 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         }
     }
 
+    // A Luban claim is the same financial boundary: it records the stable
+    // client_reference before any supplier POST.  On a re-entry, reconcile the
+    // documented reference rather than attempting placement again.
+    if (hasLubanPlacementUncertainty(order)) {
+        const claimedProvider = order.productId?.provider
+            ? await Provider.findById(order.productId.provider).catch(() => null)
+            : null;
+        const claimedProviderProduct = order.productId?.providerProduct
+            ? await ProviderProduct.findById(order.productId.providerProduct).select('rawPayload').lean().catch(() => null)
+            : null;
+        if (!claimedProvider || !claimedProvider.isActive || !isLubanPlayProvider(claimedProvider, order)) {
+            const reviewOrder = await moveOrderToManualReview(order, {
+                providerOrderId: null,
+                providerStatus: 'PLACEMENT_UNCERTAIN',
+                providerIdempotencyKey: order.providerIdempotencyKey,
+                providerErrorCode: 'LUBAN_PLAY_PLACEMENT_PROVIDER_UNAVAILABLE',
+                providerErrorMessage: 'Luban Play is unavailable for placement reconciliation.',
+                rawResponse: buildLubanUncertaintyRawResponse(order, 'provider_unavailable'),
+            }, { reason: 'LUBAN_PLAY_PLACEMENT_PROVIDER_UNAVAILABLE' });
+            return { order: reviewOrder, placed: false, refunded: false };
+        }
+        const recovery = await recoverLubanUncertainPlacement(
+            order,
+            provider || getProviderAdapter(claimedProvider),
+            claimedProviderProduct
+        );
+        return { order: recovery.order || await Order.findById(orderId), placed: false, refunded: recovery.order?.refunded === true };
+    }
+
     const actorId = auditContext?.actorId ?? order.userId;
     const actorRole = auditContext?.actorRole ?? ACTOR_ROLES.SYSTEM;
     const ipAddress = auditContext?.ipAddress ?? null;
@@ -1543,7 +2042,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     try {
         if (order.productId?.providerProduct) {
             providerProduct = await ProviderProduct.findById(order.productId.providerProduct)
-                .select('externalProductId rawPayload providerCode familyKey category categoryName offerId offerName fulfillmentMode supportLevel executionBlocked isSupported isBlocked blockReason requiredFields costPrice rawPrice currency stock minQty maxQty')
+                .select('externalProductId rawPayload providerCode familyKey category categoryName offerId offerName fulfillmentMode supportLevel executionBlocked isSupported isBlocked blockReason requiredFields costPrice rawPrice currency stock minQty maxQty sourceAvailability sourceAvailabilityReason')
                 .lean();
             externalProductId = providerProduct?.externalProductId ?? null;
         }
@@ -1555,10 +2054,15 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     // ── Build provider params from customerInput.values + providerMapping ───────
     // Convert internal field keys → provider-expected parameter names.
     // Falls back to identity mapping when no providerMapping is defined.
-    const mappedCustomerFields = buildProviderParams(order, order.productId, providerProduct);
+    const genericMappedCustomerFields = buildProviderParams(order, order.productId, providerProduct);
     const stableOrderUuid = order.idempotencyKey || order._id.toString();
     const isXenaOrder = isXenaFulfillmentOrder(order, resolvedProviderDoc);
     const isCanonicalOrder = isCanonicalB2BProvider(resolvedProviderDoc);
+    const isFazerOrder = isFazerCardsOrder(order.productId, providerProduct);
+    const isLubanOrder = isLubanPlayProvider(resolvedProviderDoc, order);
+    const mappedCustomerFields = isLubanOrder
+        ? buildLubanProviderParams(order, order.productId, providerProduct)
+        : genericMappedCustomerFields;
 
     if (isXenaOrder) {
         const claim = await claimXenaFulfillmentAttempt({
@@ -1614,11 +2118,82 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         }
     }
 
-    // ── Call the provider ──────────────────────────────────────────────────────
-    console.log(`[Fulfillment] Placing order ${orderId} with provider…`);
+    let lubanPlacementClaim = null;
+    let lubanPreDispatchResult = null;
+    let lubanPreflight = null;
+    if (isLubanOrder) {
+        const clientReference = buildLubanClientReference(order);
+        lubanPreflight = validateLubanPlacementPreflight({
+            order,
+            providerProduct,
+            params: mappedCustomerFields,
+            clientReference,
+        });
+        if (!lubanPreflight.valid) {
+            // This was rejected before the durable dispatch marker and before
+            // adapter invocation, so no supplier create request was attempted.
+            lubanPreDispatchResult = {
+                success: false,
+                providerOrderId: null,
+                providerStatus: 'Failed',
+                providerIdempotencyKey: null,
+                providerErrorCode: 'LUBAN_PLAY_PRE_DISPATCH_VALIDATION',
+                providerErrorMessage: lubanPreflight.errorMessage,
+                rawResponse: {
+                    placement: 'pre_dispatch_rejected',
+                    clientReference,
+                    placementDiagnostic: lubanPreflight.diagnostic,
+                },
+                errorMessage: lubanPreflight.errorMessage,
+            };
+        }
+    }
 
-    let result;
+    if (isLubanOrder && !lubanPreDispatchResult) {
+        lubanPlacementClaim = await claimLubanPlacementAttempt(order, providerProduct, lubanPreflight.diagnostic);
+        if (!lubanPlacementClaim.claimed) {
+            const current = lubanPlacementClaim.current;
+            if (current && hasLubanPlacementUncertainty(current)) {
+                const recovery = await recoverLubanUncertainPlacement(current, resolvedProvider, providerProduct);
+                return { order: recovery.order || await Order.findById(orderId), placed: false, refunded: recovery.order?.refunded === true };
+            }
+            return { order: current || await Order.findById(orderId), placed: false, refunded: current?.refunded === true };
+        }
+    }
+
+    // Persist ownership before the external side effect. A process crash after
+    // this point leaves a durable correlation record and is held for review;
+    // it must never be retried with a fresh idempotency key.
+    let fazerCardsPlacementClaim = null;
+    if (isFazerOrder) {
+        fazerCardsPlacementClaim = await claimFazerCardsPlacement({
+            order,
+            family: providerProduct?.familyKey || order.productId?.familyKey,
+        });
+        if (!fazerCardsPlacementClaim.claimed) {
+            const current = fazerCardsPlacementClaim.current;
+            // Another worker may still be persisting the same placement. Do not
+            // overwrite its PROCESSING transition; the durable claim itself
+            // prevents a second POST. A later recovery action can escalate a
+            // stale claim without racing the active owner.
+            return { order: current || await Order.findById(orderId), placed: false, refunded: false };
+        }
+    }
+
+    // ── Call the provider ──────────────────────────────────────────────────────
+    let result = lubanPreDispatchResult;
     try {
+        if (result) {
+            // A pre-dispatch Luban rejection is already fully classified.
+            // Do not invoke any provider adapter method.
+        } else {
+        if (fazerCardsPlacementClaim) {
+            const submitted = await markFazerCardsPlacementSubmitted({
+                orderId: order._id,
+                ownerToken: fazerCardsPlacementClaim.ownerToken,
+            });
+            if (!submitted) return { order: await Order.findById(orderId), placed: false, refunded: false };
+        }
         const useFazerCardsCodeDelivery = isFazerCardsCodeDeliveryOrder(order.productId, providerProduct);
         const useFazerCardsControlledAuto = isFazerCardsControlledAutoOrder(order.productId, providerProduct);
         if (useFazerCardsCodeDelivery) {
@@ -1665,6 +2240,16 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
             ...mappedCustomerFields,
         };
         if (isXenaOrder) placementParams.xenaPlacementGate = activeXenaPlacementGate;
+        if (isLubanOrder) placementParams.lubanClientReference = lubanPlacementClaim.clientReference;
+
+        if (isLubanOrder) {
+            const dispatching = await markLubanPlacementDispatching(lubanPlacementClaim.claimed);
+            if (!dispatching) return { order: await Order.findById(orderId), placed: false, refunded: false };
+            lubanPlacementClaim.claimed = dispatching;
+            console.log(`[Fulfillment] Dispatching Luban Play order ${orderId} after pre-dispatch validation.`);
+        } else {
+            console.log(`[Fulfillment] Placing order ${orderId} with provider…`);
+        }
 
         result = isCanonicalOrder
             ? await resolvedProvider.placeOrder({
@@ -1674,6 +2259,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
                 params: mappedCustomerFields,
             })
             : await resolvedProvider.placeOrder(placementParams);
+        }
         }
     } catch (err) {
         if (isCanonicalOrder) {
@@ -1713,6 +2299,16 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
                 },
                 errorMessage: 'Xena recharge outcome is uncertain and requires manual review.',
             };
+        } else if (isFazerOrder) {
+            // FazerCards' HTTP rejection contract is not sufficiently documented
+            // to prove no upstream order exists. Preserve the stable claim and
+            // require correlation instead of refunding or retrying blindly.
+            result = buildFazerCardsManualReviewResult({
+                providerIdempotencyKey: fazerCardsPlacementClaim?.providerIdempotencyKey || order.providerIdempotencyKey,
+                providerErrorCode: err.code || 'FAZERCARDS_PLACEMENT_UNKNOWN',
+                providerErrorMessage: 'FazerCards placement outcome is uncertain and requires reconciliation.',
+                rawResponse: err.providerBody || { httpStatus: Number(err.response?.status || err.statusCode || 0) || null, code: err.code || null },
+            });
         } else {
         // Classify the error: transient (network/timeout) vs hard rejection.
         //
@@ -1753,7 +2349,72 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         }
     }
 
-    const logResult = isFazerCardsCodeDeliveryOrder(order.productId, providerProduct)
+    if (isLubanOrder && lubanPlacementClaim?.claimed && result) {
+        // Keep the original field-mapping diagnostic with every final result;
+        // supplier responses and later recovery must not erase it.
+        result = {
+            ...result,
+            rawResponse: {
+                ...(result.rawResponse && typeof result.rawResponse === 'object' ? result.rawResponse : {}),
+                placementDiagnostic: lubanPlacementClaim.claimed.providerRawResponse?.placementDiagnostic
+                    ?? lubanPlacementClaim.claimed.providerRawResponse
+                    ?? null,
+            },
+        };
+    }
+
+    if (isFazerOrder && result?.success === false && result?.manualReview !== true && !result?.providerOrderId &&
+        /^FAZERCARDS_HTTP_/.test(String(result?.providerErrorCode || ''))) {
+        // The adapter normalized a transport-level 4xx before this layer saw
+        // it. Without a provider order id or documented no-order proof it is
+        // still an ambiguous placement, never an automatic-refund outcome.
+        result = buildFazerCardsManualReviewResult({
+            providerIdempotencyKey: result.providerIdempotencyKey || fazerCardsPlacementClaim?.providerIdempotencyKey || order.providerIdempotencyKey,
+            providerRequestId: result.providerRequestId || null,
+            providerErrorCode: result.providerErrorCode,
+            providerErrorMessage: 'FazerCards placement outcome is uncertain and requires manual review.',
+            rawResponse: result.rawResponse,
+        });
+    }
+
+    if (fazerCardsPlacementClaim) {
+        const outcome = result?.outcome || classifyFazerCardsOutcome({ rawStatus: result?.providerStatus });
+        const state = result?.manualReview === true || outcome === FAZER_CARDS_OUTCOMES.UNKNOWN_REMOTE_OUTCOME && !result?.providerOrderId
+            ? 'AMBIGUOUS'
+            : result?.providerOrderId
+                ? 'SUBMITTED'
+                : 'RESOLVED';
+        await markFazerCardsPlacementOutcome({
+            orderId: order._id,
+            ownerToken: fazerCardsPlacementClaim.ownerToken,
+            state,
+        });
+    }
+
+    if (isLubanOrder && !result?.providerOrderId && (
+        result?.manualReview === true
+        || result?.success === true
+        || ['Unknown', 'Pending', 'PLACEMENT_UNCERTAIN'].includes(String(result?.providerStatus || ''))
+    )) {
+        // A timeout, disconnect, or incomplete accepted response is never a
+        // licence to repeat a create request.  The durable claim above is
+        // intentionally reconciled only through client_reference.
+        const claimed = await Order.findById(orderId);
+        const recovery = await recoverLubanUncertainPlacement(claimed, resolvedProvider, providerProduct);
+        return { order: recovery.order || await Order.findById(orderId), placed: false, refunded: false };
+    }
+
+    const logResult = isLubanOrder
+        ? {
+            success: result?.success,
+            manualReview: result?.manualReview,
+            providerStatus: result?.providerStatus,
+            providerOrderId: result?.providerOrderId || null,
+            providerRequestId: result?.providerRequestId || null,
+            providerErrorCode: result?.providerErrorCode || null,
+            deliveredCodeCount: Array.isArray(result?.deliveryCodes) ? result.deliveryCodes.length : 0,
+        }
+        : isFazerCardsCodeDeliveryOrder(order.productId, providerProduct)
         ? {
             success: result?.success,
             manualReview: result?.manualReview,
@@ -1827,6 +2488,23 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         }
 
         return { order: reviewOrder || await Order.findById(orderId), placed: false, refunded: false };
+    }
+
+    if (isKanzPriceChangeRejection(result, resolvedProviderDoc, order)) {
+        const recovery = await attemptKanzPriceRecovery({
+            order,
+            result,
+            product: order.productId,
+            providerProduct,
+            adapter: resolvedProvider,
+            providerIdempotencyKey: canonicalPlacementClaim?.providerIdempotencyKey,
+            auditContext,
+            actorId,
+            actorRole,
+            ipAddress,
+            userAgent,
+        });
+        if (recovery) return recovery;
     }
 
     if (!result.success) {
@@ -1966,6 +2644,26 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         return { order: await Order.findById(orderId), placed: true, refunded: false };
     }
 
+    // Gift-card completion is not durable until the delivered code/PIN payload
+    // has been encrypted in ProviderDeliveredCode.  Reuse the polling handler
+    // so immediate and delayed delivery have identical safety semantics.
+    if (isLubanOrder &&
+        String(order.productId?.fulfillmentMode || '').trim().toUpperCase() === FULFILLMENT_MODES.CODE_DELIVERY &&
+        String(result.providerStatus || '').trim().toLowerCase() === 'delivered') {
+        const preparedOrder = await Order.findByIdAndUpdate(orderId, {
+            $set: {
+                ...buildProviderResultUpdate(result),
+                lastCheckedAt: now,
+            },
+        }, { new: true });
+        const processed = await processOrderStatusResult(preparedOrder, result);
+        return {
+            order: await Order.findById(orderId),
+            placed: processed.action === 'completed',
+            refunded: false,
+        };
+    }
+
     // Case A: Completed immediately
     await Order.findByIdAndUpdate(orderId, {
         $set: {
@@ -2020,6 +2718,30 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
             claimedOrder.providerStatus === 'PLACEMENT_UNCERTAIN') {
             console.error(`[Fulfillment] Canonical recovery crash for order ${orderId}; retaining placement uncertainty:`, fatalErr.message);
             return { order: claimedOrder, placed: false, refunded: claimedOrder.refunded === true };
+        }
+
+        if (isLubanPlayProvider(claimedProvider, claimedOrder) && hasLubanPlacementUncertainty(claimedOrder)) {
+            console.error(`[Fulfillment] Luban Play recovery crash for order ${orderId}; retaining placement uncertainty:`, fatalErr.message);
+            return { order: claimedOrder, placed: false, refunded: claimedOrder.refunded === true };
+        }
+
+        // FazerCards has the same no-second-placement safety boundary. Once a
+        // persistent claim exists, an interrupted local writer is ambiguous;
+        // never let the generic crash handler manufacture a failure/refund.
+        if (normalizeProviderCode(claimedOrder?.providerCode).replace(/[-\s]+/g, '_') === PROVIDER_CODES.FAZER_CARDS &&
+            claimedOrder?.status === ORDER_STATUS.PROCESSING &&
+            !claimedOrder.providerOrderId &&
+            ['CLAIMED', 'SUBMITTED', 'AMBIGUOUS'].includes(claimedOrder.fazerCardsPlacementState)) {
+            const reviewOrder = await moveOrderToManualReview(claimedOrder, {
+                providerOrderId: null,
+                providerStatus: 'Unknown',
+                providerIdempotencyKey: claimedOrder.providerIdempotencyKey,
+                providerErrorCode: 'FAZERCARDS_PLACEMENT_UNKNOWN',
+                providerErrorMessage: 'FazerCards placement was interrupted and requires correlation before any retry.',
+                rawResponse: { errorCode: 'FAZERCARDS_PLACEMENT_UNKNOWN' },
+                errorMessage: 'FazerCards placement was interrupted and requires correlation before any retry.',
+            }, { reason: 'FAZERCARDS_PLACEMENT_UNKNOWN' });
+            return { order: reviewOrder || await Order.findById(orderId), placed: false, refunded: false };
         }
 
         if (activeXenaPlacementGate?.phase === 'POST_DISPATCHING' || activeXenaPlacementGate?.phase === 'POST_AMBIGUOUS') {
@@ -2177,6 +2899,40 @@ const processOrderStatusResult = async (order, statusResult) => {
         }
 
         return { action: 'pending' };
+    }
+
+    const isLubanGiftCardDeliveryCompletion =
+        (
+            normalizeProviderCode(order.providerCode).replace(/[-\s]+/g, '_') === PROVIDER_CODES.LUBAN_PLAY
+            || String(order.providerIdempotencyKey || '').startsWith('provider:luban-play:')
+        )
+        && String(order.fulfillmentMode || '').trim().toUpperCase() === FULFILLMENT_MODES.CODE_DELIVERY
+        && String(providerStatus || '').trim().toLowerCase() === 'delivered';
+
+    if (isLubanGiftCardDeliveryCompletion) {
+        try {
+            const delivery = await storeLubanDeliveredCodes({
+                order,
+                deliveredCodes: statusResult.deliveryCodes || [],
+            });
+            if (delivery.deliveredCodeCount < Number(order.quantity || 1)) {
+                await moveOrderToManualReview(order, {
+                    ...statusResult,
+                    providerErrorCode: 'LUBAN_PLAY_DELIVERY_CODES_MISSING',
+                    providerErrorMessage: 'Luban Play reported delivery without all required encrypted code records.',
+                    rawResponse: statusResult.rawResponse,
+                }, { reason: 'LUBAN_PLAY_DELIVERY_CODES_MISSING' });
+                return { action: 'manualReview' };
+            }
+        } catch (error) {
+            await moveOrderToManualReview(order, {
+                ...statusResult,
+                providerErrorCode: 'LUBAN_PLAY_DELIVERY_STORAGE_FAILED',
+                providerErrorMessage: 'Luban Play delivered codes could not be stored securely.',
+                rawResponse: statusResult.rawResponse,
+            }, { reason: 'LUBAN_PLAY_DELIVERY_STORAGE_FAILED' });
+            return { action: 'manualReview' };
+        }
     }
 
     if (statusResult.manualReview === true) {
@@ -2540,6 +3296,72 @@ const pollCanonicalUncertainPlacements = async (providerOverride, stats) => {
     return processedIds;
 };
 
+const pollLubanUncertainPlacements = async (providerOverride, stats) => {
+    const candidates = await Order.find({
+        status: ORDER_STATUS.PROCESSING,
+        executionType: ORDER_EXECUTION_TYPES.AUTOMATIC,
+        providerStatus: 'PLACEMENT_UNCERTAIN',
+        providerOrderId: { $in: [null, ''] },
+        providerIdempotencyKey: /^provider:luban-play:/,
+    }).populate('productId', 'provider providerProduct').sort({ lastCheckedAt: 1 }).limit(200);
+
+    const processedIds = new Set();
+    for (const order of candidates) {
+        if (!hasLubanPlacementUncertainty(order)) continue;
+        try {
+            // The limit is evaluated before contacting Luban again.  A known
+            // unresolved placement is escalated locally, never retried.
+            if (Number(order.retryCount || 0) >= LUBAN_PLACEMENT_MAX_RECOVERY_ATTEMPTS) {
+                const recovery = await deferLubanPlacementRecovery(order, {
+                    recovery: 'retry_limit',
+                    forceManualReview: true,
+                });
+                processedIds.add(String(order._id));
+                stats.checked++;
+                if (recovery.action === 'manualReview') stats.manualReview++;
+                else stats.pending++;
+                continue;
+            }
+            const providerDoc = order.productId?.provider
+                ? await Provider.findById(order.productId.provider)
+                : null;
+            if (!providerDoc?.isActive || !isLubanPlayProvider(providerDoc, order)) {
+                const reviewOrder = await moveOrderToManualReview(order, {
+                    providerOrderId: null,
+                    providerStatus: 'PLACEMENT_UNCERTAIN',
+                    providerIdempotencyKey: order.providerIdempotencyKey,
+                    providerErrorCode: 'LUBAN_PLAY_PLACEMENT_PROVIDER_UNAVAILABLE',
+                    providerErrorMessage: 'Luban Play is unavailable for placement reconciliation.',
+                    rawResponse: buildLubanUncertaintyRawResponse(order, 'provider_unavailable'),
+                }, { reason: 'LUBAN_PLAY_PLACEMENT_PROVIDER_UNAVAILABLE' });
+                if (reviewOrder) stats.manualReview++;
+                stats.checked++;
+                processedIds.add(String(order._id));
+                continue;
+            }
+            const providerProduct = order.productId?.providerProduct
+                ? await ProviderProduct.findById(order.productId.providerProduct).select('rawPayload').lean()
+                : null;
+            const recovery = await recoverLubanUncertainPlacement(
+                order,
+                providerOverride || getProviderAdapter(providerDoc),
+                providerProduct,
+                { countRetry: true }
+            );
+            processedIds.add(String(order._id));
+            stats.checked++;
+            if (recovery.action === 'completed') stats.completed++;
+            else if (recovery.action === 'failed') stats.failed++;
+            else if (recovery.action === 'manualReview') stats.manualReview++;
+            else stats.pending++;
+        } catch (error) {
+            stats.errors.push(`[LUBAN_PLAY_UNCERTAIN:${order._id}] ${error.message}`);
+            stats.pending++;
+        }
+    }
+    return processedIds;
+};
+
 /**
  * pollProcessingOrders(providerOverride?)
  *
@@ -2566,6 +3388,7 @@ const pollProcessingOrders = async (providerOverride = null) => {
     const stats = { checked: 0, completed: 0, failed: 0, pending: 0, manualReview: 0, errors: [] };
 
     const canonicalReferencePolledOrderIds = await pollCanonicalUncertainPlacements(providerOverride, stats);
+    const lubanReferencePolledOrderIds = await pollLubanUncertainPlacements(providerOverride, stats);
 
     const xenaOrdersMissingProviderId = await Order.find({
         status: ORDER_STATUS.PROCESSING,
@@ -2613,8 +3436,12 @@ const pollProcessingOrders = async (providerOverride = null) => {
     };
     // A reference recovery that just found a provider ID already applied this
     // cycle's status; don't immediately count it again in the legacy batch.
-    if (canonicalReferencePolledOrderIds.size) {
-        normalPollingQuery._id = { $nin: [...canonicalReferencePolledOrderIds] };
+    const alreadyReferencePolled = new Set([
+        ...canonicalReferencePolledOrderIds,
+        ...lubanReferencePolledOrderIds,
+    ]);
+    if (alreadyReferencePolled.size) {
+        normalPollingQuery._id = { $nin: [...alreadyReferencePolled] };
     }
     const processingOrders = await Order.find(normalPollingQuery)
         .sort({ lastCheckedAt: 1 }).limit(200);  // oldest-checked first, cap 200/run
@@ -2887,10 +3714,58 @@ const reconcileFailedOrderRefunds = async ({ limit = 100 } = {}) => {
     return stats;
 };
 
+// Recovery never dispatches FazerCards. Its only placement action is to claim
+// a bounded local lease and make an unresolved submission visible to operators.
+// This is deliberately separate from provider polling: a missing remote id is
+// not evidence that the provider did not accept the original POST.
+const recoverFazerCardsFinancialSafety = async ({ limit = 25, leaseMs = 300000 } = {}) => {
+    const safeLimit = Math.min(Math.max(Number.parseInt(limit, 10) || 25, 1), 200);
+    const safeLeaseMs = Math.min(Math.max(Number.parseInt(leaseMs, 10) || 300000, 30000), 30 * 60 * 1000);
+    const now = new Date();
+    const stats = { scanned: 0, leased: 0, manualReview: 0, skipped: 0, errors: [] };
+    const candidates = await Order.find({
+        providerCode: { $in: ['fazer_cards', 'fazer-cards', 'fazercards'] },
+        status: { $in: [ORDER_STATUS.PROCESSING, ORDER_STATUS.MANUAL_REVIEW] },
+        fazerCardsPlacementState: { $in: ['CLAIMED', 'SUBMITTED', 'AMBIGUOUS'] },
+        $or: [{ fazerCardsRecoveryLeaseUntil: null }, { fazerCardsRecoveryLeaseUntil: { $lte: now } }],
+    }).sort({ fazerCardsPlacementClaimedAt: 1, createdAt: 1 }).limit(safeLimit).lean();
+    stats.scanned = candidates.length;
+    for (const candidate of candidates) {
+        const token = new mongoose.Types.ObjectId().toString();
+        const leased = await Order.findOneAndUpdate({
+            _id: candidate._id,
+            status: { $in: [ORDER_STATUS.PROCESSING, ORDER_STATUS.MANUAL_REVIEW] },
+            fazerCardsPlacementState: { $in: ['CLAIMED', 'SUBMITTED', 'AMBIGUOUS'] },
+            $or: [{ fazerCardsRecoveryLeaseUntil: null }, { fazerCardsRecoveryLeaseUntil: { $lte: now } }],
+        }, { $set: { fazerCardsRecoveryLeaseToken: token, fazerCardsRecoveryLeaseUntil: new Date(now.getTime() + safeLeaseMs), fazerCardsRecoveryLastAt: now }, $inc: { fazerCardsRecoveryAttempts: 1 } }, { new: true });
+        if (!leased) { stats.skipped += 1; continue; }
+        stats.leased += 1;
+        try {
+            // A providerOrderId gives the ordinary poller a correlation path;
+            // do not change its state here. Without it we require review.
+            if (leased.providerOrderId) { stats.skipped += 1; continue; }
+            const updated = await Order.findOneAndUpdate({ _id: leased._id, fazerCardsRecoveryLeaseToken: token }, {
+                $set: {
+                    status: ORDER_STATUS.MANUAL_REVIEW,
+                    fazerCardsPlacementState: 'AMBIGUOUS',
+                    fazerCardsRecoveryReason: 'FAZERCARDS_PLACEMENT_CORRELATION_REQUIRED',
+                    providerErrorCode: 'FAZERCARDS_PLACEMENT_CORRELATION_REQUIRED',
+                    providerErrorMessage: 'FazerCards placement has no reliable provider order correlation; manual reconciliation is required.',
+                    rejectionReason: 'FazerCards placement outcome remains ambiguous; automatic retry and refund are blocked.',
+                    lastCheckedAt: new Date(),
+                },
+            }, { new: true });
+            if (updated) { stats.manualReview += 1; notifyOrderManualReview(updated, { reason: 'FAZERCARDS_PLACEMENT_CORRELATION_REQUIRED', source: 'fazercards_recovery' }); }
+        } catch (err) { stats.errors.push(`[${candidate._id}] ${err.message}`); }
+    }
+    return stats;
+};
+
 module.exports = {
     executeOrder,
     refundFailedOrder,
     processOrderStatusResult,
     pollProcessingOrders,
     reconcileFailedOrderRefunds,
+    recoverFazerCardsFinancialSafety,
 };

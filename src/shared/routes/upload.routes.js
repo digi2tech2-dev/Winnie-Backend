@@ -14,7 +14,7 @@
 const { Router } = require('express');
 const authenticate = require('../middlewares/authenticate');
 const authorize = require('../middlewares/authorize');
-const { createUpload } = require('../middlewares/upload');
+const { createUpload, validateUploadedFiles } = require('../middlewares/upload');
 const { BusinessRuleError } = require('../errors/AppError');
 const { sendSuccess } = require('../utils/apiResponse');
 
@@ -46,15 +46,17 @@ router.post('/:category', (req, res, next) => {
     const upload = createUpload(category);
     upload.single('image')(req, res, (err) => {
         if (err) return next(err);
+        return validateUploadedFiles(req, res, (validationError) => {
+            if (validationError) return next(validationError);
+            if (!req.file) {
+                return next(
+                    new BusinessRuleError('No image file provided.', 'MISSING_FILE')
+                );
+            }
 
-        if (!req.file) {
-            return next(
-                new BusinessRuleError('No image file provided.', 'MISSING_FILE')
-            );
-        }
-
-        const relativePath = `/uploads/${category}/${req.file.filename}`;
-        sendSuccess(res, { path: relativePath }, 'Image uploaded successfully.');
+            const relativePath = `/uploads/${category}/${req.file.filename}`;
+            return sendSuccess(res, { path: relativePath }, 'Image uploaded successfully.');
+        });
     });
 });
 
