@@ -27,11 +27,11 @@ const createProviderValidation = [
     body('adapterType')
         .optional({ nullable: true, checkFalsy: true })
         .isString().trim().toLowerCase()
-        .isIn(['canonical-b2b']).withMessage('adapterType is unsupported'),
+        .isIn(['canonical-b2b', 'luban-play']).withMessage('adapterType is unsupported'),
 
     body('baseUrl')
         .notEmpty().withMessage('baseUrl is required')
-        .isURL().withMessage('baseUrl must be a valid URL'),
+        .isURL({ protocols: ['https'], require_protocol: true }).withMessage('baseUrl must be a valid HTTPS URL'),
 
     body('apiToken')
         .optional({ nullable: true })
@@ -68,10 +68,10 @@ const updateProviderValidation = [
     body('adapterType')
         .optional({ nullable: true, checkFalsy: true })
         .isString().trim().toLowerCase()
-        .isIn(['canonical-b2b']).withMessage('adapterType is unsupported'),
+        .isIn(['canonical-b2b', 'luban-play']).withMessage('adapterType is unsupported'),
 
     body('baseUrl')
-        .optional().isURL(),
+        .optional().isURL({ protocols: ['https'], require_protocol: true }),
 
     body('apiToken')
         .optional({ nullable: true }).isString(),

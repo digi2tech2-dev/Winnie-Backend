@@ -80,6 +80,7 @@ const captureRawBody = (req, _res, buf) => {
     if (
         req.originalUrl?.startsWith(`${API_PREFIX}/webhooks/payments/paymento`) ||
         req.originalUrl?.startsWith(`${API_PREFIX}/webhooks/payments/ziina`) ||
+        req.originalUrl?.startsWith(`${API_PREFIX}/webhooks/payments/tamara`) ||
         req.originalUrl?.startsWith(`${API_PREFIX}/webhooks/providers/fazercards`)
     ) {
         req.rawBody = Buffer.from(buf || Buffer.alloc(0));
@@ -167,7 +168,14 @@ app.use(`${API_PREFIX}/me`, meRoutes);
 app.get(`${API_PREFIX}/categories`, async (req, res) => {
     try {
         const categorySvc = require('./modules/categories/category.service');
-        const categories = await categorySvc.listCategories({ includeInactive: false });
+        const hasSearch = Object.prototype.hasOwnProperty.call(req.query, 'search');
+        const search = String(req.query.search ?? '').trim();
+        if (hasSearch && (typeof req.query.search !== 'string' || search.length > 100)) {
+            return res.status(400).json({ success: false, message: 'Search must be a string of up to 100 characters.' });
+        }
+        const categories = hasSearch
+            ? await categorySvc.searchCategories(search)
+            : await categorySvc.listCategories({ includeInactive: false });
         res.json({ success: true, message: 'Categories retrieved', data: { categories } });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to load categories' });
@@ -223,16 +231,35 @@ app.get(`${API_PREFIX}/public/catalog`, async (req, res) => {
     try {
         const { Category } = require('./modules/categories/category.model');
         const { Product } = require('./modules/products/product.model');
+        const search = String(req.query.search || '').trim();
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 100);
+        const productFilter = {
+            isActive: true,
+            visibleInStore: { $ne: false },
+            deletedAt: null,
+            $or: [
+                { providerCode: { $ne: 'FAZER_CARDS' } },
+                { providerCode: 'FAZER_CARDS', customerPurchaseEnabled: true, status: 'available' },
+            ],
+        };
+        if (search) {
+            productFilter.name = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+        }
+        const skip = (page - 1) * limit;
 
-        const [categories, products] = await Promise.all([
+        const [categories, products, total] = await Promise.all([
             Category.find({ isActive: true })
-                .select('name nameAr image slug sortOrder parentCategory')
-                .sort({ sortOrder: 1 })
+                .select('name nameAr image slug sortOrder parentCategory compatCategoryId')
+                .sort({ sortOrder: 1, name: 1, _id: 1 })
                 .lean(),
-            Product.find({ isActive: true, deletedAt: null })
+            Product.find(productFilter)
                 .select('name description image category displayOrder minQty maxQty orderFields')
-                .sort({ displayOrder: 1 })
+                .sort({ displayOrder: 1, name: 1, _id: 1 })
+                .skip(skip)
+                .limit(limit)
                 .lean(),
+            Product.countDocuments(productFilter),
         ]);
 
         // Double-check: strip any financial field that might leak via virtuals or getters
@@ -251,6 +278,12 @@ app.get(`${API_PREFIX}/public/catalog`, async (req, res) => {
             success: true,
             message: 'Public catalog',
             data: { categories, products: safeProducts },
+            pagination: {
+                page,
+                limit,
+                total,
+                pages: Math.ceil(total / limit),
+            },
         });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to load public catalog' });

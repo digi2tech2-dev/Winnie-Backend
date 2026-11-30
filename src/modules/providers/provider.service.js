@@ -10,6 +10,10 @@ const {
     BusinessRuleError,
 } = require('../../shared/errors/AppError');
 const { hasSecretValue } = require('../../shared/utils/secretEncryption');
+const {
+    assertSafeProviderBaseUrl,
+    assertCredentialsReenteredForUrlChange,
+} = require('../../shared/utils/providerUrlSecurity');
 
 // =============================================================================
 // PROVIDER CRUD
@@ -19,7 +23,8 @@ const createProvider = async ({ name, baseUrl, apiKey, apiToken, adapterType, sy
     const existing = await Provider.findOne({ name: new RegExp(`^${name}$`, 'i') });
     if (existing) throw new ConflictError(`A provider named '${name}' already exists.`);
 
-    return Provider.create({ name, baseUrl, apiKey, apiToken, adapterType, syncInterval, isActive });
+    const safeBaseUrl = await assertSafeProviderBaseUrl(baseUrl);
+    return Provider.create({ name, baseUrl: safeBaseUrl, apiKey, apiToken, adapterType, syncInterval, isActive });
 };
 
 const listProviders = async ({ includeInactive = false } = {}) => {
@@ -41,6 +46,13 @@ const updateProvider = async (providerId, updates) => {
 
     const provider = await Provider.findById(providerId);
     if (!provider) throw new NotFoundError('Provider');
+
+    if (safe.baseUrl !== undefined) {
+        safe.baseUrl = await assertSafeProviderBaseUrl(safe.baseUrl);
+        if (safe.baseUrl !== provider.baseUrl) {
+            assertCredentialsReenteredForUrlChange(provider, safe);
+        }
+    }
 
     for (const [key, value] of Object.entries(safe)) {
         if ((key === 'apiToken' || key === 'apiKey') && !hasSecretValue(value)) {

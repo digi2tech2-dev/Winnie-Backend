@@ -104,6 +104,22 @@ const userSchema = new mongoose.Schema(
             default: null,
         },
 
+        // The minimum address data Tamara requires for a hosted checkout.
+        // It is saved only after the customer explicitly submits it for Tamara.
+        tamaraProfile: {
+            firstName: { type: String, trim: true, maxlength: 80, default: null },
+            lastName: { type: String, trim: true, maxlength: 80, default: null },
+            line1: { type: String, trim: true, maxlength: 160, default: null },
+            line2: { type: String, trim: true, maxlength: 160, default: null },
+            city: { type: String, trim: true, maxlength: 100, default: null },
+            region: { type: String, trim: true, maxlength: 100, default: null },
+            postalCode: { type: String, trim: true, maxlength: 32, default: null },
+            countryCode: { type: String, trim: true, uppercase: true, maxlength: 2, default: null },
+            phone: { type: String, trim: true, maxlength: 30, default: null },
+            updatedAt: { type: Date, default: null },
+            _id: false,
+        },
+
         password: {
             type: String,
             // Not required for OAuth users (Google sign-in never sets a password)
@@ -180,6 +196,16 @@ const userSchema = new mongoose.Schema(
         isTwoFactorEnabled: {
             type: Boolean,
             default: false,
+        },
+
+        /**
+         * Incremented after an account-security change. JWTs include this value
+         * so previously issued sessions can be revoked without a token store.
+         */
+        authVersion: {
+            type: Number,
+            default: 0,
+            min: 0,
         },
 
         role: {
@@ -685,6 +711,19 @@ userSchema.pre('save', async function (next) {
     next();
 });
 
+userSchema.pre('save', function invalidateSessionsAfterSensitiveChange(next) {
+    if (!this.isNew && (
+        this.isModified('password')
+        || this.isModified('role')
+        || this.isModified('status')
+        || this.isModified('blockedAt')
+        || this.isModified('email')
+    )) {
+        this.authVersion = Number(this.authVersion || 0) + 1;
+    }
+    next();
+});
+
 // ─── Instance Methods ─────────────────────────────────────────────────────────
 userSchema.methods.comparePassword = async function (candidatePassword) {
     return bcrypt.compare(candidatePassword, this.password);
@@ -702,6 +741,7 @@ userSchema.methods.toSafeObject = function () {
     delete obj.twoFactorOtpExpires;
     delete obj.twoFactorTempToken;
     delete obj.twoFactorTempTokenExpires;
+    delete obj.authVersion;
     delete obj.apiToken;
     delete obj.apiKeyHash;
     delete obj.apiKeyRevokedHash;

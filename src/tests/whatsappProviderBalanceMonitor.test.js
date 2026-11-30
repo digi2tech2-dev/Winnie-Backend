@@ -106,8 +106,16 @@ describe('durable provider-balance WhatsApp warnings', () => {
         const provider = await createProvider('stale-high');
         await configure(provider);
         let resolveOld;
-        const oldRun = monitor.runOnce({ bypassInProcessGuard: true, readBalance: jest.fn(() => new Promise((resolve) => { resolveOld = resolve; })) });
-        await new Promise((resolve) => setImmediate(resolve));
+        let markOldReadStarted;
+        const oldReadStarted = new Promise((resolve) => { markOldReadStarted = resolve; });
+        const oldRun = monitor.runOnce({
+            bypassInProcessGuard: true,
+            readBalance: jest.fn(() => new Promise((resolve) => {
+                resolveOld = resolve;
+                markOldReadStarted();
+            })),
+        });
+        await oldReadStarted;
         await monitor.runOnce({ bypassInProcessGuard: true, readBalance: jest.fn().mockResolvedValue(balance(5)) });
         resolveOld(balance(11));
         await oldRun;

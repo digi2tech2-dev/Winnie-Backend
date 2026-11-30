@@ -7,7 +7,7 @@ const requireActiveUser = require('../../shared/middlewares/requireActiveUser');
 const authorize = require('../../shared/middlewares/authorize');
 const { authorizeRoles, requirePermission, requireAnyPermission } = authorize;
 const validate = require('../../shared/middlewares/validate');
-const { createUpload } = require('../../shared/middlewares/upload');
+const { createUpload, validateUploadedFiles } = require('../../shared/middlewares/upload');
 const referralController = require('./referral.controller');
 const { GROUP_REQUEST_PERMISSIONS } = require('../groupRequests/groupRequest.constants');
 const {
@@ -56,6 +56,7 @@ router.post(
     requireActiveUser,
     authorizeRoles('CUSTOMER'),
     subAgentProofUpload.single('proofImage'),
+    validateUploadedFiles,
     body('requestedMessage').optional({ nullable: true }).isString().trim().isLength({ max: 1000 }),
     body('message').optional({ nullable: true }).isString().trim().isLength({ max: 1000 }),
     body('reason').optional({ nullable: true }).isString().trim().isLength({ max: 1000 }),

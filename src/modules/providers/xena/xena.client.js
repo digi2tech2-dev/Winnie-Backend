@@ -187,6 +187,7 @@ class XenaClient {
         this.http = axios.create({
             baseURL: resolvedBaseUrl,
             timeout: Number.isFinite(resolvedTimeout) && resolvedTimeout > 0 ? resolvedTimeout : DEFAULT_TIMEOUT_MS,
+            maxRedirects: 0,
             headers: {
                 Authorization: `Bearer ${apiToken}`,
                 Accept: 'application/json',

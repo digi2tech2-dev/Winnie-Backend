@@ -317,7 +317,7 @@ describe('Customer-safe group-change options', () => {
             status: USER_STATUS.PENDING,
         });
         const token = jwt.sign(
-            { id: pendingCustomer._id, role: pendingCustomer.role },
+            { id: pendingCustomer._id, role: pendingCustomer.role, v: pendingCustomer.authVersion ?? 0 },
             config.jwt.secret,
             { expiresIn: '1h' }
         );

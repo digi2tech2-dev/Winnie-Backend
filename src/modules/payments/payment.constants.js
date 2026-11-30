@@ -2,6 +2,7 @@
 
 const PAYMENT_PURPOSES = Object.freeze({
     WALLET_TOPUP: 'WALLET_TOPUP',
+    ORDER_PAYMENT: 'ORDER_PAYMENT',
 });
 
 const PAYMENT_GATEWAYS = Object.freeze({
@@ -10,6 +11,7 @@ const PAYMENT_GATEWAYS = Object.freeze({
     PAYMENTO: 'PAYMENTO',
     ZIINA: 'ZIINA',
     TAP: 'TAP',
+    TAMARA: 'TAMARA',
 });
 
 const PAYMENT_METHODS = Object.freeze({

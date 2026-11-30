@@ -37,7 +37,7 @@ beforeEach(async () => {
 });
 
 const tokenFor = (user) => jwt.sign(
-    { id: user._id, role: user.role },
+    { id: user._id, role: user.role, v: user.authVersion ?? 0 },
     config.jwt.secret,
     { expiresIn: '1h' }
 );

@@ -32,6 +32,14 @@ const sanitize = (value) => {
     }, {});
 };
 
+const customerSafePlacementMessage = (value) => {
+    const message = redactSecretText(String(value || 'Provider request failed'));
+    if (/provider has increased the price for this service/i.test(message)) {
+        return 'The supplier price changed during final validation.';
+    }
+    return message;
+};
+
 const normaliseBaseUrl = (baseUrl) => String(baseUrl || '').trim().replace(/\/+$/, '');
 
 const assertCanonicalBaseUrl = (baseUrl) => {
@@ -197,6 +205,7 @@ class CanonicalB2BAdapter extends BaseProviderAdapter {
         this._client = options.httpClient || axios.create({
             baseURL,
             timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+            maxRedirects: 0,
             headers: {
                 'api-token': token,
                 'Content-Type': 'application/json',
@@ -310,7 +319,9 @@ class CanonicalB2BAdapter extends BaseProviderAdapter {
             const order = data?.data;
             if (isDefinitiveCanonicalRejection(data)) {
                 return makeFailureResult({
-                    message: redactSecretText(String(order?.message ?? data?.message ?? 'Canonical B2B provider rejected the order')),
+                    message: customerSafePlacementMessage(
+                        order?.message ?? data?.message ?? 'Canonical B2B provider rejected the order'
+                    ),
                     rawResponse: data,
                     providerOrderId: order?.order_id ?? null,
                 });
@@ -324,7 +335,9 @@ class CanonicalB2BAdapter extends BaseProviderAdapter {
             const status = normaliseCanonicalStatus(order.status);
             if (status.providerStatus === 'reject') {
                 return makeFailureResult({
-                    message: redactSecretText(String(order.message ?? data?.message ?? 'Canonical B2B provider rejected the order')),
+                    message: customerSafePlacementMessage(
+                        order.message ?? data?.message ?? 'Canonical B2B provider rejected the order'
+                    ),
                     rawResponse: data,
                     providerOrderId: order.order_id,
                 });
@@ -342,7 +355,7 @@ class CanonicalB2BAdapter extends BaseProviderAdapter {
             }
             const details = getErrorDetails(error);
             return makeFailureResult({
-                message: redactSecretText(String(details.body?.message ?? details.message)),
+                message: customerSafePlacementMessage(details.body?.message ?? details.message),
                 rawResponse: {
                     httpStatus: details.httpStatus,
                     code: details.body?.code ?? null,

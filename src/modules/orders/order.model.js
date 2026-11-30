@@ -3,6 +3,7 @@
 const mongoose = require('mongoose');
 
 const ORDER_STATUS = Object.freeze({
+    PENDING_PAYMENT: 'PENDING_PAYMENT', // Hosted payment session exists; supplier execution is forbidden.
     PENDING: 'PENDING',
     PROCESSING: 'PROCESSING',     // ← wallet deducted, awaiting provider confirmation
     COMPLETED: 'COMPLETED',
@@ -15,6 +16,11 @@ const ORDER_STATUS = Object.freeze({
 const ORDER_EXECUTION_TYPES = Object.freeze({
     MANUAL: 'manual',
     AUTOMATIC: 'automatic',    // ← NEW: goes through provider fulfillment engine
+});
+
+const ORDER_PAYMENT_METHODS = Object.freeze({
+    WALLET: 'WALLET',
+    TAMARA: 'TAMARA',
 });
 
 /**
@@ -155,6 +161,16 @@ const orderSchema = new mongoose.Schema(
             set: (v) => String(v ?? '0'),
         },
 
+        // Distinguishes wallet-funded orders from externally settled orders.
+        // External orders must never enter a wallet-refund path.
+        paymentMethod: {
+            type: String,
+            enum: Object.values(ORDER_PAYMENT_METHODS),
+            default: ORDER_PAYMENT_METHODS.WALLET,
+            required: true,
+            index: true,
+        },
+
         // ── Currency Snapshot ────────────────────────────────────────────────
         // Written ONCE at creation. Immutable. Ensures historical accuracy
         // even when platform exchange rates are updated later.
@@ -287,6 +303,16 @@ const orderSchema = new mongoose.Schema(
             default: null,
         },
 
+        /**
+         * Links the two local orders created when Kanz confirms that it
+         * rejected a request solely because its own catalog price changed.
+         * This is operational metadata, never a provider-side reference.
+         */
+        priceRecovery: {
+            type: mongoose.Schema.Types.Mixed,
+            default: null,
+        },
+
         // ── Timestamps for audit ─────────────────────────────────────────────
 
         refundedAt: {
@@ -323,6 +349,25 @@ const orderSchema = new mongoose.Schema(
             default: null,
             index: true,
         },
+
+        // FazerCards placement is externally side-effecting. These fields form
+        // a persistent one-way claim before the outbound request; a restart can
+        // therefore preserve ambiguity instead of issuing a second order.
+        fazerCardsPlacementState: {
+            type: String,
+            enum: ['UNCLAIMED', 'CLAIMED', 'SUBMITTED', 'AMBIGUOUS', 'RESOLVED'],
+            default: 'UNCLAIMED',
+            index: true,
+        },
+        fazerCardsPlacementOwner: { type: String, default: null, select: false },
+        fazerCardsPlacementClaimedAt: { type: Date, default: null },
+        fazerCardsPlacementSubmittedAt: { type: Date, default: null },
+        fazerCardsPlacementResolvedAt: { type: Date, default: null },
+        fazerCardsRecoveryLeaseToken: { type: String, default: null, select: false },
+        fazerCardsRecoveryLeaseUntil: { type: Date, default: null, index: true },
+        fazerCardsRecoveryAttempts: { type: Number, default: 0, min: 0 },
+        fazerCardsRecoveryLastAt: { type: Date, default: null },
+        fazerCardsRecoveryReason: { type: String, default: null },
 
         providerOrderId: {
             type: mongoose.Schema.Types.Mixed,  // Number (Royal Crown) OR String (Alkasr "ID_xxx")
@@ -554,4 +599,10 @@ orderSchema.index(
 
 const Order = mongoose.model('Order', orderSchema);
 
-module.exports = { Order, ORDER_STATUS, ORDER_EXECUTION_TYPES, MAX_RETRY_COUNT };
+module.exports = {
+    Order,
+    ORDER_STATUS,
+    ORDER_EXECUTION_TYPES,
+    ORDER_PAYMENT_METHODS,
+    MAX_RETRY_COUNT,
+};

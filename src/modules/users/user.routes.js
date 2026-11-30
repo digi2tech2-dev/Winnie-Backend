@@ -6,7 +6,7 @@ const { updateUserValidation } = require('./user.validation');
 const validate = require('../../shared/middlewares/validate');
 const authenticate = require('../../shared/middlewares/authenticate');
 const authorize = require('../../shared/middlewares/authorize');
-const { createUpload } = require('../../shared/middlewares/upload');
+const { createUpload, validateUploadedFiles } = require('../../shared/middlewares/upload');
 
 const avatarUpload = createUpload('avatars');
 
@@ -36,7 +36,7 @@ router.patch('/me', userController.updateMyProfile);
  * @desc   Update own avatar
  * @access Any authenticated user
  */
-router.patch('/me/avatar', avatarUpload.single('avatar'), userController.updateMyAvatar);
+router.patch('/me/avatar', avatarUpload.single('avatar'), validateUploadedFiles, userController.updateMyAvatar);
 
 /**
  * @route  GET /api/users/me/api-access

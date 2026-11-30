@@ -26,7 +26,7 @@ const runMiddleware = (middleware, req) => new Promise((resolve, reject) => {
 });
 
 const signToken = (user) => jwt.sign(
-    { id: user._id, role: user.role },
+    { id: user._id, role: user.role, v: user.authVersion ?? 0 },
     config.jwt.secret,
     { expiresIn: '1h' }
 );

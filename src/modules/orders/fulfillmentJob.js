@@ -22,7 +22,9 @@
  */
 
 const cron = require('node-cron');
-const { pollProcessingOrders, reconcileFailedOrderRefunds } = require('../orders/orderFulfillment.service');
+const { pollProcessingOrders, reconcileFailedOrderRefunds, recoverFazerCardsFinancialSafety } = require('../orders/orderFulfillment.service');
+const { reconcileTamaraSettlements } = require('../payments/tamara/tamara.settlement.service');
+const config = require('../../config/config');
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
@@ -63,8 +65,14 @@ const runOnce = async (providerOverride = null) => {
         // bounded repair pass. It only settles terminal FAILED orders and uses
         // the same transactional/ledger idempotency safeguards as live failures.
         const refundReconciliation = await reconcileFailedOrderRefunds({ limit: 100 });
+        const fazerCardsRecovery = config.providers.fazerCards.recoveryEnabled
+            ? await recoverFazerCardsFinancialSafety({ limit: config.providers.fazerCards.recoveryBatchSize, leaseMs: config.providers.fazerCards.recoveryLeaseMs })
+            : { disabled: true };
+        const tamaraSettlement = config.payments.tamara.enabled
+            ? await reconcileTamaraSettlements({ limit: 100 })
+            : { disabled: true };
         const elapsed = Date.now() - startedAt;
-        const result = { ...stats, refundReconciliation };
+        const result = { ...stats, refundReconciliation, fazerCardsRecovery, tamaraSettlement };
         console.log(`[FulfillmentJob] Poll completed in ${elapsed}ms:`, result);
         return result;
 

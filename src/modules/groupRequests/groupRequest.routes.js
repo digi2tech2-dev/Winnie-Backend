@@ -7,7 +7,7 @@ const authorize = require('../../shared/middlewares/authorize');
 const { authorizeRoles, requirePermission, requireAnyPermission } = authorize;
 const validate = require('../../shared/middlewares/validate');
 const groupRequestController = require('./groupRequest.controller');
-const { createUpload } = require('../../shared/middlewares/upload');
+const { createUpload, validateUploadedFiles } = require('../../shared/middlewares/upload');
 const {
     createGroupRequestValidation,
     myGroupRequestListValidation,
@@ -32,6 +32,7 @@ router.post(
     requireActiveUser,
     authorizeRoles('CUSTOMER'),
     subAgentProofUpload.single('proofImage'),
+    validateUploadedFiles,
     createGroupRequestValidation,
     validate,
     groupRequestController.createMyRequest

@@ -40,7 +40,7 @@ beforeEach(async () => {
     await clearCollections();
 });
 
-const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role }, config.jwt.secret, { expiresIn: '1h' });
+const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role, v: user.authVersion ?? 0 }, config.jwt.secret, { expiresIn: '1h' });
 
 const setup = async () => {
     const group = await createGroup({ name: `Notifications-${Date.now()}` });

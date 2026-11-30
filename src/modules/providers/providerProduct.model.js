@@ -23,6 +23,17 @@ const SUPPORT_LEVELS = Object.freeze({
     DISCOVERY_UNCONFIRMED: 'DISCOVERY_UNCONFIRMED',
 });
 
+// This is intentionally independent from isActive/supportLevel.  Those
+// fields describe Winnie configuration/classification; this one describes
+// what a *complete* FazerCards source snapshot proved about the offer.
+const SOURCE_AVAILABILITY = Object.freeze({
+    AVAILABLE: 'AVAILABLE',
+    EXPLICITLY_UNAVAILABLE: 'EXPLICITLY_UNAVAILABLE',
+    MISSING_PENDING: 'MISSING_PENDING',
+    MISSING_CONFIRMED: 'MISSING_CONFIRMED',
+    UNKNOWN: 'UNKNOWN',
+});
+
 /**
  * ProviderProduct — INTERNAL ONLY.
  *
@@ -87,6 +98,29 @@ const providerProductSchema = new mongoose.Schema(
             type: String,
             trim: true,
             default: null,
+        },
+
+        // Normalized, bounded search material maintained by catalog sync and
+        // the translated-name update path. These fields avoid regex scans of
+        // rawPayload while preserving provider-scoped active filtering.
+        searchNamePrefixes: {
+            type: [String],
+            default: [],
+        },
+
+        searchNamePhrases: {
+            type: [String],
+            default: [],
+        },
+
+        searchLookup: {
+            type: [String],
+            default: [],
+        },
+
+        searchIdentifiers: {
+            type: [String],
+            default: [],
         },
 
         rawPrice: {
@@ -194,6 +228,22 @@ const providerProductSchema = new mongoose.Schema(
             default: null,
         },
 
+        sourceAvailability: {
+            type: String,
+            enum: Object.values(SOURCE_AVAILABILITY),
+            default: SOURCE_AVAILABILITY.UNKNOWN,
+            index: true,
+        },
+        sourceAvailabilityReason: { type: String, trim: true, default: null },
+        sourceAvailabilityChangedAt: { type: Date, default: null },
+        sourceLastSeenAt: { type: Date, default: null },
+        sourceLastSeenSnapshotId: { type: String, default: null, index: true },
+        sourceLastMissingSnapshotId: { type: String, default: null },
+        sourceMissingSince: { type: Date, default: null },
+        sourceConsecutiveMissingSnapshots: { type: Number, default: 0, min: 0 },
+        sourceMetadataFingerprint: { type: String, default: null },
+        sourceReappearanceReviewRequired: { type: Boolean, default: false },
+
         fulfillmentMode: {
             type: String,
             enum: Object.values(FULFILLMENT_MODES),
@@ -281,6 +331,23 @@ providerProductSchema.index(
     { name: 'provider_active_products' }
 );
 
+// Provider-scoped option searches always constrain provider and active state
+// before evaluating the human/search identifier fields.
+providerProductSchema.index(
+    { provider: 1, isActive: 1, externalProductId: 1 },
+    { name: 'provider_active_external_product' }
+);
+
+providerProductSchema.index(
+    { provider: 1, isActive: 1, offerId: 1 },
+    { name: 'provider_active_offer_id' }
+);
+
+providerProductSchema.index(
+    { provider: 1, isActive: 1, searchLookup: 1 },
+    { name: 'provider_active_search_lookup' }
+);
+
 /**
  * Stale-sync detection: find all products that haven't been synced recently.
  */
@@ -316,4 +383,4 @@ providerProductSchema.pre('validate', async function enforceUniqueProviderProduc
 
 const ProviderProduct = mongoose.model('ProviderProduct', providerProductSchema);
 
-module.exports = { ProviderProduct, FULFILLMENT_MODES, SUPPORT_LEVELS };
+module.exports = { ProviderProduct, FULFILLMENT_MODES, SUPPORT_LEVELS, SOURCE_AVAILABILITY };

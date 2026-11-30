@@ -140,7 +140,7 @@ const getContentType = (filename) => {
 
 const isInlineContent = (filename) => {
     const ext = path.extname(filename).toLowerCase();
-    return Boolean(IMAGE_TYPES[ext] || ext === '.pdf');
+    return Boolean(IMAGE_TYPES[ext]);
 };
 
 module.exports = {

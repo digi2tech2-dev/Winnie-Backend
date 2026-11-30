@@ -2,7 +2,12 @@
 
 const { Router } = require('express');
 const orderController = require('./order.controller');
-const { createOrderValidation, quoteOrderValidation, orderIdParamValidation } = require('./order.validation');
+const {
+    createOrderValidation,
+    quoteOrderValidation,
+    tamaraCheckoutValidation,
+    orderIdParamValidation,
+} = require('./order.validation');
 const validate = require('../../shared/middlewares/validate');
 const authenticate = require('../../shared/middlewares/authenticate');
 const authorize = require('../../shared/middlewares/authorize');
@@ -32,6 +37,15 @@ router.post(
 );
 
 router.post(
+    '/tamara-quote',
+    requireActiveUser,
+    authorizeRoles('CUSTOMER', 'ADMIN'),
+    quoteOrderValidation,
+    validate,
+    orderController.quoteTamaraOrder
+);
+
+router.post(
     '/',
     requireActiveUser,
     authorizeRoles('CUSTOMER', 'ADMIN'),
@@ -39,6 +53,16 @@ router.post(
     validate,
     validateOrderDynamicFields,
     orderController.createOrder
+);
+
+router.post(
+    '/tamara-checkout',
+    requireActiveUser,
+    authorizeRoles('CUSTOMER', 'ADMIN'),
+    tamaraCheckoutValidation,
+    validate,
+    validateOrderDynamicFields,
+    orderController.createTamaraCheckout
 );
 
 /**

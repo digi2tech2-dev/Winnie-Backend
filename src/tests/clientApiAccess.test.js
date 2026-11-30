@@ -59,7 +59,7 @@ const apiFetch = (path, apiKey, options = {}) => fetch(`${baseUrl}${path}`, {
     },
 });
 
-const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role }, config.jwt.secret, { expiresIn: '1h' });
+const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role, v: user.authVersion ?? 0 }, config.jwt.secret, { expiresIn: '1h' });
 
 describe('client API access hardening', () => {
     it('accepts X-API-Key and Authorization Bearer for hashed keys', async () => {

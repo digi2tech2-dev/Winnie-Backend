@@ -144,7 +144,7 @@ const googleCallback = catchAsync(async (req, res) => {
         .replace(/\/+$/, '');                  // strip trailing slashes
 
     // If admin not yet approved — redirect frontend can show "pending" message
-    if (!result.token) {
+    if (!result.ready) {
         return res.redirect(`${frontendBase}/auth?status=pending`);
     }
 

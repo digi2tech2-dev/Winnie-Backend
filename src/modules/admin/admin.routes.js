@@ -75,10 +75,10 @@
 const { Router } = require('express');
 const authenticate = require('../../shared/middlewares/authenticate');
 const authorize = require('../../shared/middlewares/authorize');
-const { authorizeRoles, requirePermission, requireAnyPermission } = authorize;
+const { authorizeRoles, requirePermission, requireExplicitPermission, requireAnyPermission } = authorize;
 const catchAsync = require('../../shared/utils/catchAsync');
 const { sendSuccess, sendPaginated } = require('../../shared/utils/apiResponse');
-const { createUpload } = require('../../shared/middlewares/upload');
+const { createUpload, validateUploadedFiles } = require('../../shared/middlewares/upload');
 const { authLimiter, walletLimiter } = require('../../shared/middlewares/rateLimiter');
 const validate = require('../../shared/middlewares/validate');
 
@@ -178,14 +178,14 @@ router.patch('/users/:id/credit-limit', authorizeRoles('ADMIN'), validateBody(sc
 router.patch('/users/:id/group', authorizeRoles('ADMIN'), validateBody(schemas.updateUserGroup), usersCtrl.updateUserGroup);
 router.patch('/users/:id/password', authorizeRoles('ADMIN'), validateBody(schemas.resetUserPassword), usersCtrl.resetUserPassword);
 router.post('/users/:id/reset-password', authorizeRoles('ADMIN'), validateBody(schemas.resetUserPassword), usersCtrl.resetUserPassword);
-router.patch('/users/:id/avatar', authorizeRoles('ADMIN'), avatarUpload.single('avatar'), usersCtrl.updateUserAvatar);
+router.patch('/users/:id/avatar', authorizeRoles('ADMIN'), avatarUpload.single('avatar'), validateUploadedFiles, usersCtrl.updateUserAvatar);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // PROVIDERS
 // ═══════════════════════════════════════════════════════════════════════════════
 
 router.get('/providers', requireAnyPermission('suppliers.manage', 'products.manage', 'manage_providers', 'manage_products'), providersCtrl.listProviders);
-router.post('/providers', requirePermission('suppliers.manage'), validateBody(schemas.createProvider), providersCtrl.createProvider);
+router.post('/providers', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.createProvider), providersCtrl.createProvider);
 // sub-resource actions BEFORE /:id to avoid param collision
 router.post('/providers/fazercards/test-connection', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.testFazerCardsConnection);
 router.get('/providers/fazercards/balance', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getFazerCardsBalance);
@@ -218,9 +218,9 @@ router.post('/providers/fazercards/orders/:orderId/manual/fail', authorizeRoles(
 router.post('/providers/fazercards/orders/:orderId/manual/note', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsManualNote), providersCtrl.noteFazerCardsManualOrder);
 router.post('/providers/fazercards/orders/:orderId/delivered-codes', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsManualDeliveredCode), providersCtrl.storeFazerCardsManualDeliveredCode);
 router.get('/providers/fazercards/code-delivery/products/:productId/readiness', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getFazerCardsCodeDeliveryReadiness);
-router.post('/providers/fazercards/products/bulk-update-launch', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsBulkLaunch), providersCtrl.bulkUpdateFazerCardsLaunch);
-router.post('/providers/fazercards/products/publish-eligible', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsPublishEligibleLaunch), providersCtrl.publishEligibleFazerCardsProducts);
-router.post('/providers/fazercards/products/:productId/launch', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsProductLaunch), providersCtrl.updateFazerCardsProductLaunch);
+router.post('/providers/fazercards/products/bulk-update-launch', authorizeRoles('ADMIN'), requireExplicitPermission('suppliers.manage'), validateBody(schemas.fazerCardsBulkLaunch), providersCtrl.bulkUpdateFazerCardsLaunch);
+router.post('/providers/fazercards/products/publish-eligible', authorizeRoles('ADMIN'), requireExplicitPermission('suppliers.manage'), validateBody(schemas.fazerCardsPublishEligibleLaunch), providersCtrl.publishEligibleFazerCardsProducts);
+router.post('/providers/fazercards/products/:productId/launch', authorizeRoles('ADMIN'), requireExplicitPermission('suppliers.manage'), validateBody(schemas.fazerCardsProductLaunch), providersCtrl.updateFazerCardsProductLaunch);
 router.get('/providers/fazercards/products/:productId/readiness', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getFazerCardsProductReadiness);
 router.post('/providers/fazercards/products/:productId/dry-run', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsUnifiedDryRun), providersCtrl.dryRunFazerCardsProduct);
 router.post('/providers/fazercards/orders/:orderId/sync-status', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.syncFazerCardsOrderStatus);
@@ -229,24 +229,24 @@ router.get('/providers/fazercards/provider-products', authorizeRoles('ADMIN'), r
 router.get('/providers/fazercards/provider-products/:id/import-preview', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.previewFazerCardsProviderProductImport);
 router.post('/providers/fazercards/provider-products/:id/import', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsProviderProductImport), providersCtrl.importFazerCardsProviderProduct);
 router.get('/providers/fazercards/provider-products/:id', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getFazerCardsProviderProductDetails);
-router.get('/providers/:id/balance', requirePermission('suppliers.manage'), providersCtrl.getProviderBalance);
-router.get('/providers/:id/products', requirePermission('suppliers.manage'), providersCtrl.getProviderLiveProducts);
-router.post('/providers/:id/test-connection', requirePermission('suppliers.manage'), providersCtrl.testProviderConnection);
-router.get('/providers/:id/check-order', requirePermission('suppliers.manage'), providersCtrl.checkProviderOrder);
-router.post('/providers/:id/xena/challenge', requirePermission('suppliers.manage'), validateBody(schemas.xenaConnectionChallenge), providersCtrl.challengeXenaConnection);
-router.post('/providers/:id/xena/reconnect', requirePermission('suppliers.manage'), validateBody(schemas.xenaConnectionChallenge), providersCtrl.reconnectXenaConnection);
-router.post('/providers/:id/xena/verify', requirePermission('suppliers.manage'), validateBody(schemas.xenaConnectionVerify), providersCtrl.verifyXenaConnection);
-router.get('/providers/:id/xena/status', requirePermission('suppliers.manage'), providersCtrl.getXenaConnectionStatus);
-router.post('/providers/:id/xena/balance/refresh', requirePermission('suppliers.manage'), providersCtrl.refreshXenaBalance);
-router.get('/providers/:id/xena/product-config', requirePermission('suppliers.manage'), providersCtrl.getXenaProductConfig);
-router.patch('/providers/:id/xena/product-config', requirePermission('suppliers.manage'), validateBody(schemas.xenaProductConfig), providersCtrl.updateXenaProductConfig);
-router.post('/providers/:id/xena/sync-product', requirePermission('suppliers.manage'), providersCtrl.syncXenaSyntheticProduct);
-router.post('/providers/:id/xena/verify-target', requirePermission('suppliers.manage'), validateBody(schemas.xenaTargetVerification), providersCtrl.verifyXenaTarget);
-router.get('/providers/:providerId/products/:externalProductId/price', requirePermission('suppliers.manage'), providersCtrl.getProductPrice);
-router.patch('/providers/:id/toggle', requirePermission('suppliers.manage'), providersCtrl.toggleProvider);
+router.get('/providers/:id/balance', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getProviderBalance);
+router.get('/providers/:id/products', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getProviderLiveProducts);
+router.post('/providers/:id/test-connection', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.testProviderConnection);
+router.get('/providers/:id/check-order', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.checkProviderOrder);
+router.post('/providers/:id/xena/challenge', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.xenaConnectionChallenge), providersCtrl.challengeXenaConnection);
+router.post('/providers/:id/xena/reconnect', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.xenaConnectionChallenge), providersCtrl.reconnectXenaConnection);
+router.post('/providers/:id/xena/verify', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.xenaConnectionVerify), providersCtrl.verifyXenaConnection);
+router.get('/providers/:id/xena/status', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getXenaConnectionStatus);
+router.post('/providers/:id/xena/balance/refresh', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.refreshXenaBalance);
+router.get('/providers/:id/xena/product-config', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getXenaProductConfig);
+router.patch('/providers/:id/xena/product-config', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.xenaProductConfig), providersCtrl.updateXenaProductConfig);
+router.post('/providers/:id/xena/sync-product', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.syncXenaSyntheticProduct);
+router.post('/providers/:id/xena/verify-target', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.xenaTargetVerification), providersCtrl.verifyXenaTarget);
+router.get('/providers/:providerId/products/:externalProductId/price', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getProductPrice);
+router.patch('/providers/:id/toggle', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.toggleProvider);
 router.get('/providers/:id', requirePermission('suppliers.manage'), providersCtrl.getProviderById);
-router.patch('/providers/:id', requirePermission('suppliers.manage'), validateBody(schemas.updateProvider), providersCtrl.updateProvider);
-router.delete('/providers/:id', requirePermission('suppliers.manage'), providersCtrl.deleteProvider);
+router.patch('/providers/:id', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.updateProvider), providersCtrl.updateProvider);
+router.delete('/providers/:id', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.deleteProvider);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // ORDERS
