@@ -117,7 +117,9 @@ describe('[0] provider link option safety', () => {
 
     it('provider product option keeps tiny supplier prices as exact strings', async () => {
         const provider = await makeProvider({ name: 'mock' });
+        const { buildProviderProductSearchFields } = require('../modules/providers/providerProductSearch');
         await ProviderProduct.create({
+            ...buildProviderProductSearchFields({ rawName: 'Xena live', externalProductId: '7098' }),
             provider: provider._id,
             externalProductId: '7098',
             rawName: 'Xena live',

@@ -165,17 +165,19 @@ describe('GET /api/me/products category pagination', () => {
         expect(rawBasePrice.payload.data).toEqual([]);
     });
 
-    it('preserves regex search behavior for non-category product callers', async () => {
+    it('treats search text as literal input for non-category callers', async () => {
         const { customer } = await createCustomerWithGroup({ currency: 'USD' });
         await Product.create([
             product('PUBG UC 60', 'pubg'),
             product('Mobile UC 60', 'mobile'),
         ]);
 
-        const { payload } = await callGetProducts(customer, { search: '^PUBG' });
+        const { payload } = await callGetProducts(customer, { search: 'PUBG' });
 
         expect(payload.pagination.total).toBe(1);
         expect(payload.data.map((item) => item.name)).toEqual(['PUBG UC 60']);
+        const literal = await callGetProducts(customer, { search: '^PUBG' });
+        expect(literal.payload.pagination.total).toBe(0);
     });
 
     it('counts and pages within the selected category before applying skip', async () => {

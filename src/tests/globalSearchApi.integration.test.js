@@ -6,7 +6,7 @@ const app = require('../app');
 const config = require('../config/config');
 const { Category } = require('../modules/categories/category.model');
 const { Product } = require('../modules/products/product.model');
-const { connectTestDB, createCustomerWithGroup, disconnectTestDB } = require('./testHelpers');
+const { clearCollections, connectTestDB, createCustomerWithGroup, disconnectTestDB } = require('./testHelpers');
 
 const PUBG_ID = '6a92cbc9fd1b7b830172b174';
 const PUBG_PARENT_ID = '6a4da4f7387abd79e3cb92b8';
@@ -26,6 +26,7 @@ const requestJson = (path, headers = {}) => new Promise((resolve, reject) => {
 
 beforeAll(async () => {
     await connectTestDB();
+    await clearCollections();
     await Category.collection.insertMany([
         {
             _id: PUBG_PARENT_ID,
@@ -79,6 +80,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
     await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    await clearCollections();
     await disconnectTestDB();
 });
 

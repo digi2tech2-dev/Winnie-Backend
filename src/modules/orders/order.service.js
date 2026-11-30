@@ -870,16 +870,28 @@ const _attemptCreateOrder = async (
         // â”€â”€ FINAL ROUNDING â€” only place we round to 2dp â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const chargedAmount = orderPricing.chargedAmount;
 
+        const isAutomatic = fazerCardsMode
+            ? fazerCardsMode.isAutoProvider && product.providerExecutionEnabled === true
+            : product.executionType === ORDER_EXECUTION_TYPES.AUTOMATIC;
+        const hasConfirmedKanzCost = confirmedKanzPrice !== null
+            && String(product.provider) === String(preflightProduct.provider)
+            && String(product.providerProduct) === String(preflightProduct.providerProduct)
+            && product.providerPrice != null
+            && compare(String(product.providerPrice), String(confirmedKanzPrice)) === 0;
+
+        if (isAutomatic && product.pricingMode === PRICING_MODES.MANUAL && hasConfirmedKanzCost
+            && compare(String(pricing.customerUnitPriceUsd), String(confirmedKanzPrice)) < 0) {
+            throw new BusinessRuleError(
+                'This product is temporarily unavailable at its current price. Please contact support.',
+                'PROVIDER_PRICE_INCREASED'
+            );
+        }
+
         // Only Kanz orders with a confirmed live price and unchanged supplier
         // mapping may use a different amount than the accepted wallet quote.
         if (acceptedQuote) {
             const sameCurrency = acceptedQuote.currency === userCurrency;
-            const mayReprice = confirmedKanzPrice !== null
-                && product.pricingMode === PRICING_MODES.SYNC
-                && String(product.provider) === String(preflightProduct.provider)
-                && String(product.providerProduct) === String(preflightProduct.providerProduct)
-                && product.providerPrice != null
-                && compare(String(product.providerPrice), String(confirmedKanzPrice)) === 0;
+            const mayReprice = hasConfirmedKanzCost && product.pricingMode === PRICING_MODES.SYNC;
             if (!sameCurrency || (!mayReprice && acceptedQuote.payableAmount !== chargedAmount.toFixed(2))) {
                 throw new BusinessRuleError('The price changed. Please review the current price before ordering.', 'QUOTE_PRICE_CHANGED');
             }
@@ -939,9 +951,6 @@ const _attemptCreateOrder = async (
         // â”€â”€ 5. Determine initial status & execution type â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         // An AUTOMATIC product â†’ PROCESSING (fulfillment attempted post-commit)
         // Any other case        â†’ PENDING   (admin handles manually)
-        const isAutomatic = fazerCardsMode
-            ? fazerCardsMode.isAutoProvider && product.providerExecutionEnabled === true
-            : product.executionType === ORDER_EXECUTION_TYPES.AUTOMATIC;
         const isFazerCardsProviderDisabled = Boolean(fazerCardsMode && !isAutomatic);
         const isManualOrder = (
             fazerCardsMode?.isManualFulfillment === true ||
@@ -1129,7 +1138,11 @@ const _attemptCreateOrder = async (
             await session.abortTransaction();
         }
 
-        if ((err.code === 112 || err.code === 24) && !isRetry) {
+        const transactionAborted = err.code === 251
+            && (err.hasErrorLabel?.('TransientTransactionError') || err.errorLabels?.includes('TransientTransactionError'));
+        const commitUnknown = err.hasErrorLabel?.('UnknownTransactionCommitResult')
+            || err.errorLabels?.includes('UnknownTransactionCommitResult');
+        if (!isRetry && !commitUnknown && (err.code === 112 || err.code === 24 || transactionAborted)) {
             session.endSession();
             await new Promise((r) => setTimeout(r, 10));
             return _attemptCreateOrder(

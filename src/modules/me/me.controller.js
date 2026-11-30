@@ -33,6 +33,7 @@ const {
     normalizeSubmittedCustomFields,
 } = require('../payments/paymentCustomFields');
 const fazerCardsContracts = require('../providers/fazercards/fazercardsContracts');
+const mongoose = require('mongoose');
 
 const FAZER_CARDS_CUSTOMER_PRODUCT_FILTER = {
     $or: [
@@ -187,6 +188,55 @@ const exposeSafeCustomerProduct = (product) => {
 
 const parsePage = (v) => Math.max(1, parseInt(v, 10) || 1);
 const parseLimit = (v) => Math.min(100, Math.max(1, parseInt(v, 10) || 20));
+
+const resolveCustomerCategory = async (value) => {
+    const identifier = String(value || '').trim();
+    if (!identifier) return null;
+
+    const { Category } = require('../categories/category.model');
+    const exactIdentifier = new RegExp(`^${escapeRegex(identifier)}$`, 'i');
+    const categoryFilter = {
+        isActive: true,
+        $or: [
+            { slug: identifier.toLowerCase() },
+            { name: exactIdentifier },
+            { nameAr: exactIdentifier },
+        ],
+    };
+
+    if (mongoose.Types.ObjectId.isValid(identifier)) {
+        categoryFilter.$or.push({ _id: identifier });
+    }
+    if (/^\d+$/.test(identifier)) {
+        categoryFilter.$or.push({ compatCategoryId: Number(identifier) });
+    }
+
+    const category = await Category.findOne(categoryFilter)
+        .select('_id slug name nameAr compatCategoryId')
+        .lean();
+    return category || null;
+};
+
+const getCategoryProductValues = async (value) => {
+    const identifier = String(value || '').trim();
+    if (!identifier) return { category: null, values: [] };
+
+    const category = await resolveCustomerCategory(identifier);
+    if (!category) return { category: null, values: [] };
+
+    const values = [...new Set([
+        identifier,
+        category._id,
+        category.slug,
+        category.name,
+        category.nameAr,
+        category.compatCategoryId,
+    ]
+        .filter((item) => item !== null && item !== undefined && String(item).trim())
+        .map((item) => String(item).trim()))];
+
+    return { category, values };
+};
 
 // =============================================================================
 // PROFILE  —  GET /api/me
@@ -539,26 +589,21 @@ const getProducts = catchAsync(async (req, res) => {
         deletedAt: null,
         $and: [FAZER_CARDS_CUSTOMER_PRODUCT_FILTER],
     };
-    if (req.query.search) {
-        const search = escapeRegex(String(req.query.search).trim());
-        if (search) {
-            const searchRegex = { $regex: search, $options: 'i' };
-            filter.$or = req.query.nameOnly === 'true'
-                ? [{ name: searchRegex }]
-                : [{ name: searchRegex }, { description: searchRegex }];
-        }
+    const search = String(req.query.search ?? '').trim();
+    const hasCategoryFilter = Boolean(req.query.category);
+    let category = null;
+    if (hasCategoryFilter) {
+        const resolution = await getCategoryProductValues(req.query.category);
+        category = resolution.category;
+        filter.category = { $in: resolution.values };
+    } else if (search) {
+        const searchRegex = { $regex: escapeRegex(search), $options: 'i' };
+        filter.$or = req.query.nameOnly === 'true'
+            ? [{ name: searchRegex }]
+            : [{ name: searchRegex }, { description: searchRegex }];
     }
 
     const skip = (page - 1) * limit;
-    const [products, total] = await Promise.all([
-        Product.find(filter)
-            .sort({ name: 1, _id: 1 })
-            .skip(skip)
-            .limit(limit)
-            .populate('providerProduct', 'externalProductId')
-            .lean(),
-        Product.countDocuments(filter),
-    ]);
 
     // ── 1. Resolve user's group markup ────────────────────────────────────────
     const groupPricing = await resolveUserPricingGroup(req.user);
@@ -569,7 +614,7 @@ const getProducts = catchAsync(async (req, res) => {
     const rate = await getPurchaseRate(userCurrency);
 
     // ── 3. Apply pipeline: Base → Markup → Currency ───────────────────────────
-    const converted = products.map((product) => {
+    const convertProduct = (product) => {
         const p = exposeSafeCustomerProduct(product);
         const productFinalUnitPriceUsd = getProductFinalUnitPrice(p);
         const markedUpUSD = calculateFinalPrice(productFinalUnitPriceUsd, markupPercentage);
@@ -598,9 +643,40 @@ const getProducts = catchAsync(async (req, res) => {
                 && p.status !== 'unavailable'
                 && p.isAvailableForApi !== false,
         };
-    });
+    };
 
-    sendPaginated(res, sanitizePricingForSupervisor(converted, req.user), { page, limit, total, pages: Math.ceil(total / limit) }, 'Products retrieved.');
+    const query = Product.find(filter)
+        .sort({ name: 1, _id: 1 })
+        .populate('providerProduct', 'externalProductId')
+        .lean();
+    let products;
+    let total;
+    if (category && search) {
+        // Displayed prices depend on the customer's currency and markup.
+        // Search the presented price within the selected category, before paging.
+        const needle = search.toLowerCase();
+        const includes = (value) => String(value ?? '').toLowerCase().includes(needle);
+        const categoryMatches = [category.name, category.nameAr].some(includes);
+        products = [];
+        total = 0;
+        for await (const product of query.cursor()) {
+            const converted = convertProduct(product);
+            if (!categoryMatches && ![product.name, product.description, converted.displayPriceLabel].some(includes)) {
+                continue;
+            }
+            total += 1;
+            if (total > skip && products.length < limit) products.push(converted);
+        }
+    } else {
+        const [pageProducts, count] = await Promise.all([
+            query.skip(skip).limit(limit),
+            Product.countDocuments(filter),
+        ]);
+        products = pageProducts.map(convertProduct);
+        total = count;
+    }
+
+    sendPaginated(res, sanitizePricingForSupervisor(products, req.user), { page, limit, total, pages: Math.ceil(total / limit) }, 'Products retrieved.');
 });
 
 /**

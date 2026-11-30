@@ -11,6 +11,8 @@ const { ProviderProduct } = require('../modules/providers/providerProduct.model'
 const { Product, PRICING_MODES } = require('../modules/products/product.model');
 const { Order, ORDER_EXECUTION_TYPES } = require('../modules/orders/order.model');
 const { WalletTransaction } = require('../modules/wallet/walletTransaction.model');
+const { User } = require('../modules/users/user.model');
+const { updateOrderStatus } = require('../modules/admin/admin.orders.service');
 const { createOrder } = require('../modules/orders/order.service');
 const orderFulfillmentService = require('../modules/orders/orderFulfillment.service');
 const mongoose = require('mongoose');
@@ -19,13 +21,14 @@ const {
     syncDueProviders,
     applyLiveProviderPrice,
 } = require('../modules/providers/providerProductSync.service');
-const { clearAll: clearPriceCache } = require('../modules/providers/providerPriceCache');
+const { clearAll: clearPriceCache, getLivePrice } = require('../modules/providers/providerPriceCache');
 const { registerAdapter } = require('../modules/providers/adapters/adapter.factory');
 const {
     connectTestDB,
     disconnectTestDB,
     clearCollections,
     createCustomerWithGroup,
+    createAdmin,
 } = require('./testHelpers');
 
 let catalog = [];
@@ -83,12 +86,13 @@ const createFixture = async ({
     markupValue = 0.5,
     syncInterval = 60,
     executionType = 'manual',
+    providerSlug = 'price-guard-test',
 } = {}) => {
     catalog[0].rawPrice = catalogPrice;
     const suffix = Date.now() + '-' + Math.random();
     const provider = await Provider.create({
         name: 'Price Guard ' + suffix,
-        slug: 'price-guard-test',
+        slug: providerSlug,
         baseUrl: 'https://supplier.invalid',
         isActive: true,
         syncInterval,
@@ -131,14 +135,15 @@ const submit = ({ customer, product, adapter, quantity = 1, idempotencyKey = nul
     idempotencyKey,
 });
 
-describe('generic provider price increase guard', () => {
+describe('provider price synchronization and checkout', () => {
     it('keeps a slow catalog lookup outside the MongoDB transaction lifetime', async () => {
         const previousLimit = (await mongoose.connection.db.admin().command({
             getParameter: 1,
             transactionLifetimeLimitSeconds: 1,
         })).transactionLifetimeLimitSeconds;
-        process.env.CHECKOUT_PROVIDER_PRICE_GUARD_TIMEOUT_MS = '5000';
-        const fixture = await createFixture({ executionType: ORDER_EXECUTION_TYPES.AUTOMATIC });
+        const fixture = await createFixture({
+            executionType: ORDER_EXECUTION_TYPES.AUTOMATIC, providerSlug: 'kanzcoins',
+        });
         let catalogReadFinished = false;
         fixture.adapter.getProducts = jest.fn(async () => {
             await delay(1250);
@@ -170,19 +175,15 @@ describe('generic provider price increase guard', () => {
         }
     });
 
-    it('bounds an unavailable catalog read and still commits one durable checkout', async () => {
-        process.env.CHECKOUT_PROVIDER_PRICE_GUARD_TIMEOUT_MS = '100';
+    it('does not add a live catalog read to checkout for an unrelated supplier', async () => {
         const fixture = await createFixture({ executionType: ORDER_EXECUTION_TYPES.AUTOMATIC });
         fixture.adapter.getProducts = jest.fn(async () => {
             await delay(350);
             return catalog.map((item) => ({ ...item }));
         });
-        const startedAt = Date.now();
-
         const { order } = await submit(fixture);
-        const elapsedMs = Date.now() - startedAt;
 
-        expect(elapsedMs).toBeLessThan(1000);
+        expect(fixture.adapter.getProducts).not.toHaveBeenCalled();
         expect(order.status).toBe('PROCESSING');
         expect(await Order.countDocuments({ userId: fixture.customer._id })).toBe(1);
         expect(await WalletTransaction.countDocuments({
@@ -190,7 +191,6 @@ describe('generic provider price increase guard', () => {
             type: 'DEBIT',
         })).toBe(1);
         expect(executeOrderSpy).toHaveBeenCalledTimes(1);
-        await delay(350);
     });
 
     it('returns the committed checkout before a slow provider dispatch settles', async () => {
@@ -271,7 +271,7 @@ describe('generic provider price increase guard', () => {
     });
 
     it('accepts an unchanged supplier price and debits once', async () => {
-        const fixture = await createFixture();
+        const fixture = await createFixture({ providerSlug: 'kanzcoins' });
 
         const { order } = await submit(fixture);
 
@@ -280,14 +280,15 @@ describe('generic provider price increase guard', () => {
         expect(catalogRequests).toBe(1);
     });
 
-    it('confirms a supplier increase, refreshes the linked sync product, and rejects before debit', async () => {
-        const fixture = await createFixture({ catalogPrice: '1.25' });
+    it('uses the confirmed Kanz increase to refresh the linked product before one debit', async () => {
+        const fixture = await createFixture({ catalogPrice: '1.25', providerSlug: 'kanzcoins' });
 
-        await expect(submit(fixture)).rejects.toMatchObject({ code: 'PROVIDER_PRICE_INCREASED' });
+        const { order } = await submit(fixture);
 
-        expect(await Order.countDocuments()).toBe(0);
-        expect(await WalletTransaction.countDocuments({ userId: fixture.customer._id })).toBe(0);
-        expect(catalogRequests).toBe(2);
+        expect(order.chargedAmount).toBe(1.75);
+        expect(await Order.countDocuments()).toBe(1);
+        expect(await WalletTransaction.countDocuments({ userId: fixture.customer._id, type: 'DEBIT' })).toBe(1);
+        expect(catalogRequests).toBe(1);
         expect((await ProviderProduct.findById(fixture.providerProduct._id)).rawPrice).toBe('1.25');
         const refreshed = await Product.findById(fixture.product._id);
         expect(refreshed.providerPrice).toBe('1.25');
@@ -295,12 +296,14 @@ describe('generic provider price increase guard', () => {
     });
 
     it('does not reject a reverted price merely because an earlier cache entry was higher', async () => {
-        const fixture = await createFixture({ catalogPrice: '1.25' });
+        const fixture = await createFixture({ catalogPrice: '1.25', providerSlug: 'kanzcoins' });
         const adapter = {
+            provider: fixture.provider,
             getProducts: jest.fn()
                 .mockResolvedValueOnce([{ ...catalog[0], rawPrice: '1.25' }])
                 .mockResolvedValueOnce([{ ...catalog[0], rawPrice: '1.00' }]),
         };
+        await getLivePrice(String(fixture.provider._id), 'zaffa-live', adapter);
 
         const { order } = await submit({ ...fixture, adapter });
 
@@ -309,12 +312,14 @@ describe('generic provider price increase guard', () => {
         expect(await WalletTransaction.countDocuments({ userId: fixture.customer._id, type: 'DEBIT' })).toBe(1);
     });
 
-    it('keeps a manual public price unchanged and blocks it when it is below confirmed cost', async () => {
+    it('blocks automatic fulfillment before debit when the manual selling price is below confirmed Kanz cost', async () => {
         const fixture = await createFixture({
             catalogPrice: '1.25',
             sellPrice: '1.10',
             pricingMode: PRICING_MODES.MANUAL,
             markupValue: 0,
+            executionType: ORDER_EXECUTION_TYPES.AUTOMATIC,
+            providerSlug: 'kanzcoins',
         });
 
         await expect(submit(fixture)).rejects.toMatchObject({ code: 'PROVIDER_PRICE_INCREASED' });
@@ -324,16 +329,38 @@ describe('generic provider price increase guard', () => {
 
         await expect(submit(fixture)).rejects.toMatchObject({ code: 'PROVIDER_PRICE_INCREASED' });
         expect(await WalletTransaction.countDocuments({ userId: fixture.customer._id })).toBe(0);
+        expect(await Order.countDocuments({ userId: fixture.customer._id })).toBe(0);
+        expect(executeOrderSpy).not.toHaveBeenCalled();
     });
 
-    it('allows a customer retry after a synchronized price refresh and does not place a supplier order', async () => {
-        const fixture = await createFixture({ catalogPrice: '1.25' });
-        await expect(submit(fixture)).rejects.toMatchObject({ code: 'PROVIDER_PRICE_INCREASED' });
+    it('leaves manual fulfillment pending and restores the wallet when an admin rejects it', async () => {
+        const fixture = await createFixture({
+            catalogPrice: '1.25',
+            sellPrice: '1.10',
+            pricingMode: PRICING_MODES.MANUAL,
+            markupValue: 0,
+            executionType: ORDER_EXECUTION_TYPES.MANUAL,
+            providerSlug: 'kanzcoins',
+        });
+        const { order } = await submit(fixture);
+        expect(order.status).toBe('PENDING');
+        expect(order.chargedAmount).toBe(1.10);
+        expect(executeOrderSpy).not.toHaveBeenCalled();
 
-        const refreshed = await Product.findById(fixture.product._id);
-        const result = await submit({ ...fixture, product: refreshed });
+        const admin = await createAdmin();
+        const rejected = await updateOrderStatus(order._id, 'rejected', admin._id, {
+            rejectionReason: 'Supplier cost increased',
+        });
+        expect(rejected.refunded).toBe(true);
+        expect((await User.findById(fixture.customer._id)).walletBalance).toBe(fixture.customer.walletBalance);
+        expect(executeOrderSpy).not.toHaveBeenCalled();
+    });
 
-        expect(result.order.status).toBe('PENDING');
+    it('does not dispatch an order for a manual product after synchronizing its Kanz price', async () => {
+        const fixture = await createFixture({ catalogPrice: '1.25', providerSlug: 'kanzcoins' });
+        const { order } = await submit(fixture);
+        expect(order.status).toBe('PENDING');
+        expect(executeOrderSpy).not.toHaveBeenCalled();
         expect(await WalletTransaction.countDocuments({ userId: fixture.customer._id, type: 'DEBIT' })).toBe(1);
     });
 
