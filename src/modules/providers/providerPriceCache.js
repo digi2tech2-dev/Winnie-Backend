@@ -78,8 +78,10 @@ const getLivePrice = async (providerId, externalProductId, adapter, { forceRefre
         const fetchPromise = _fetchAndCache(key, adapter);
         _pending.set(key, fetchPromise);
 
-        // Cleanup pending entry after resolution (success or failure)
-        fetchPromise.finally(() => _pending.delete(key));
+        const cleanup = () => {
+            if (_pending.get(key) === fetchPromise) _pending.delete(key);
+        };
+        void fetchPromise.then(cleanup, cleanup);
     }
 
     // Wait for the shared fetch to complete

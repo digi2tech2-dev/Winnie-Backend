@@ -24,7 +24,7 @@ const {
 let server;
 let baseUrl;
 
-const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role }, config.jwt.secret, { expiresIn: '1h' });
+const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role, v: user.authVersion ?? 0 }, config.jwt.secret, { expiresIn: '1h' });
 
 const request = async (path, { method = 'GET', token, body } = {}) => {
     const response = await fetch(`${baseUrl}${path}`, {

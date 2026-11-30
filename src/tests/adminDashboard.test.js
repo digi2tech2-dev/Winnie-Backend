@@ -40,7 +40,7 @@ beforeEach(async () => {
     orderNumber = 10000;
 });
 
-const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role }, config.jwt.secret, { expiresIn: '1h' });
+const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role, v: user.authVersion ?? 0 }, config.jwt.secret, { expiresIn: '1h' });
 
 const getSummary = async (token, query = 'from=2026-07-01&to=2026-07-10') => {
     const response = await fetch(`${baseUrl}/admin/dashboard/summary?${query}`, {

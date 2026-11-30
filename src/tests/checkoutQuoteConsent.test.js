@@ -1,6 +1,8 @@
 'use strict';
 
-const { Product } = require('../modules/products/product.model');
+const { Product, PRICING_MODES } = require('../modules/products/product.model');
+const { Provider } = require('../modules/providers/provider.model');
+const { ProviderProduct } = require('../modules/providers/providerProduct.model');
 const { Order } = require('../modules/orders/order.model');
 const { WalletTransaction } = require('../modules/wallet/walletTransaction.model');
 const { CheckoutQuote, CHECKOUT_QUOTE_STATUS } = require('../modules/orders/checkoutQuote.model');
@@ -23,11 +25,12 @@ const fixture = async () => {
     return { customer, product };
 };
 
-const createWithQuote = async ({ customer, product, quote, quantity = 1, idempotencyKey = null }) => createOrder({
+const createWithQuote = async ({ customer, product, quote, provider, quantity = 1, idempotencyKey = null }) => createOrder({
     userId: customer._id,
     productId: product._id,
     quantity,
     idempotencyKey,
+    provider,
     quoteId: quote.quoteId,
     requireQuoteConsent: true,
 });
@@ -67,6 +70,45 @@ describe('checkout quote consent', () => {
         expect(await Order.countDocuments()).toBe(0);
         expect(await WalletTransaction.countDocuments({ userId: customer._id })).toBe(0);
         expect((await CheckoutQuote.findById(quote.quoteId)).status).toBe(CHECKOUT_QUOTE_STATUS.ACTIVE);
+    });
+
+    it.each(['sufficient balance', 'insufficient balance', 'supplier unavailable'])('checks the Kanz quote with %s', async (scenario) => {
+        const { customer, product } = await fixture();
+        const kanz = await Provider.create({ name: 'Kanz', slug: 'kanzcoins', baseUrl: 'https://supplier.invalid' });
+        const linked = await ProviderProduct.create({
+            provider: kanz._id, externalProductId: 'item', rawName: 'Item', rawPrice: '10', minQty: 1, maxQty: 10,
+        });
+        await Product.updateOne({ _id: product._id }, {
+            $set: {
+                pricingMode: PRICING_MODES.SYNC, provider: kanz._id, providerProduct: linked._id,
+                providerPrice: '10', markupType: 'fixed', markupValue: 0, syncPriceWithProvider: true,
+            },
+        });
+        const quote = await quoteOrder({ userId: customer._id, productId: product._id, quantity: 1 });
+        if (scenario === 'insufficient balance') {
+            await customer.updateOne({ $set: { walletBalance: quote.chargedAmount } });
+        }
+        const provider = {
+            provider: kanz,
+            getProducts: jest.fn().mockResolvedValue([{ externalProductId: 'item', rawPrice: '12' }]),
+        };
+        if (scenario === 'supplier unavailable') {
+            await Product.updateOne({ _id: product._id }, { $set: { basePrice: '12', finalPrice: '12' } });
+            provider.getProducts.mockRejectedValue(new Error('Supplier unavailable'));
+        }
+        const result = createWithQuote({ customer, product, quote, provider });
+        const shouldCharge = scenario === 'sufficient balance';
+        if (shouldCharge) {
+            await expect(result).resolves.toMatchObject({ order: { chargedAmount: expect.any(Number) } });
+            const { order } = await result;
+            expect(order.chargedAmount).toBeGreaterThan(quote.chargedAmount);
+        } else {
+            const code = scenario === 'insufficient balance' ? 'INSUFFICIENT_FUNDS' : 'QUOTE_PRICE_CHANGED';
+            await expect(result).rejects.toMatchObject({ code });
+        }
+        expect(provider.getProducts).toHaveBeenCalledTimes(1);
+        expect(await Order.countDocuments()).toBe(shouldCharge ? 1 : 0);
+        expect(await WalletTransaction.countDocuments({ userId: customer._id })).toBe(shouldCharge ? 1 : 0);
     });
 
     it('rejects expired, foreign, and altered quote bindings before debit', async () => {

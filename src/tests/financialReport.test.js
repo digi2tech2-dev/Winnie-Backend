@@ -42,7 +42,7 @@ const seedCurrencies = () => Currency.create([
 
 const findTotal = (items, currency) => items.find((item) => item.currency === currency)?.amount || 0;
 
-const createToken = (user) => jwt.sign({ id: user._id }, config.jwt.secret, {
+const createToken = (user) => jwt.sign({ id: user._id, v: user.authVersion ?? 0 }, config.jwt.secret, {
     expiresIn: config.jwt.expiresIn,
 });
 

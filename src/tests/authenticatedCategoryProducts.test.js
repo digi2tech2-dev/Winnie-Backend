@@ -46,7 +46,7 @@ const product = (name, category, overrides = {}) => ({
 });
 
 const customerToken = (customer) => jwt.sign(
-    { id: customer._id, role: customer.role },
+    { id: customer._id, role: customer.role, v: customer.authVersion ?? 0 },
     config.jwt.secret,
     { expiresIn: '1h' },
 );

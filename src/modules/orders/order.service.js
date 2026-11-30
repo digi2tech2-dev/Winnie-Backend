@@ -1,7 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
-const { Product, PROVIDER_EXECUTION_MODES } = require('../products/product.model');
+const { Product, PRICING_MODES, PROVIDER_EXECUTION_MODES } = require('../products/product.model');
 const { Provider } = require('../providers/provider.model');
 const { ProviderProduct, FULFILLMENT_MODES } = require('../providers/providerProduct.model');
 const { ProviderDeliveredCode, DELIVERY_STATUSES } = require('../providers/fazercards/providerDeliveredCode.model');
@@ -552,14 +552,14 @@ const refreshLinkedProviderPriceBeforeCheckout = async ({ product, provider }) =
         || !product?.providerProduct
         || !provider
     ) {
-        return;
+        return null;
     }
 
     try {
         const providerProduct = await ProviderProduct.findById(product.providerProduct)
             .select('externalProductId')
             .lean();
-        if (!providerProduct?.externalProductId) return;
+        if (!providerProduct?.externalProductId) return null;
 
         const livePrice = await getLivePrice(
             String(product.provider),
@@ -567,20 +567,22 @@ const refreshLinkedProviderPriceBeforeCheckout = async ({ product, provider }) =
             provider,
             { forceRefresh: true }
         );
-        if (livePrice === null || livePrice === undefined) return;
+        if (livePrice === null || livePrice === undefined) return null;
 
         if (product.providerPrice != null && compare(String(livePrice), String(product.providerPrice)) === 0) {
-            return;
+            return livePrice;
         }
 
         await applyLiveProviderPrice({
             providerProductId: product.providerProduct,
             rawPrice: livePrice,
         });
+        return livePrice;
     } catch (error) {
         console.warn(
             `[Order] Fresh provider price refresh failed for product ${product?._id}: ${error.message}`
         );
+        return null;
     }
 };
 
@@ -742,7 +744,7 @@ const _attemptCreateOrder = async (
     const preflightProduct = await Product.findById(productId);
     _assertProductAvailable(preflightProduct);
     _normaliseOrderQuantity(quantity, preflightProduct);
-    await refreshLinkedProviderPriceBeforeCheckout({
+    const confirmedKanzPrice = await refreshLinkedProviderPriceBeforeCheckout({
         product: preflightProduct,
         provider,
     });
@@ -868,10 +870,20 @@ const _attemptCreateOrder = async (
         // â”€â”€ FINAL ROUNDING â€” only place we round to 2dp â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const chargedAmount = orderPricing.chargedAmount;
 
-        // A quote still proves ownership, product, quantity, expiry, and
-        // one-time checkout intent. Its price snapshot is intentionally not a
-        // blocking condition: checkout uses the supplier price refreshed at
-        // the start of this attempt and debits that recalculated amount.
+        // Only Kanz orders with a confirmed live price and unchanged supplier
+        // mapping may use a different amount than the accepted wallet quote.
+        if (acceptedQuote) {
+            const sameCurrency = acceptedQuote.currency === userCurrency;
+            const mayReprice = confirmedKanzPrice !== null
+                && product.pricingMode === PRICING_MODES.SYNC
+                && String(product.provider) === String(preflightProduct.provider)
+                && String(product.providerProduct) === String(preflightProduct.providerProduct)
+                && product.providerPrice != null
+                && compare(String(product.providerPrice), String(confirmedKanzPrice)) === 0;
+            if (!sameCurrency || (!mayReprice && acceptedQuote.payableAmount !== chargedAmount.toFixed(2))) {
+                throw new BusinessRuleError('The price changed. Please review the current price before ordering.', 'QUOTE_PRICE_CHANGED');
+            }
+        }
 
         // â”€â”€ 3c. FINAL PRICE GUARD â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         // Prevent NaN / Infinity / zero from reaching the wallet debit.

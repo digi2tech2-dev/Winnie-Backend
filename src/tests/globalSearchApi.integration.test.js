@@ -70,7 +70,7 @@ beforeAll(async () => {
         deletedAt: null,
     });
     const { customer } = await createCustomerWithGroup({ currency: 'USD' });
-    customerToken = jwt.sign({ id: customer._id, role: customer.role }, config.jwt.secret, { expiresIn: '1h' });
+    customerToken = jwt.sign({ id: customer._id, role: customer.role, v: customer.authVersion ?? 0 }, config.jwt.secret, { expiresIn: '1h' });
     await new Promise((resolve) => {
         server = app.listen(0, '127.0.0.1', resolve);
     });
