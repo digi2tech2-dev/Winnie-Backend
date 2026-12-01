@@ -56,7 +56,7 @@ const startServer = async () => {
                 console.log('HTTP server closed.');
                 await mongoose.connection.close();
                 console.log('MongoDB connection closed.');
-                process.exit(0);
+                process.exit(signal === 'unhandledRejection' ? 1 : 0);
             });
 
             setTimeout(() => {
