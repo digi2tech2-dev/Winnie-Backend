@@ -169,6 +169,13 @@ const userSchema = new mongoose.Schema(
             default: null,
         },
 
+        passwordReset: {
+            type: new mongoose.Schema({
+                id: String, digest: String, sentAt: Date, expiresAt: Date, attempts: Number,
+            }, { _id: false }),
+            select: false,
+        },
+
         twoFactorOtp: {
             type: String,
             select: false,
@@ -719,6 +726,8 @@ userSchema.pre('save', function invalidateSessionsAfterSensitiveChange(next) {
         || this.isModified('blockedAt')
         || this.isModified('email')
     )) {
+        this.set('passwordReset', undefined);
+        this.markModified('passwordReset');
         this.authVersion = Number(this.authVersion || 0) + 1;
     }
     next();
@@ -734,6 +743,7 @@ userSchema.methods.comparePassword = async function (candidatePassword) {
  */
 userSchema.methods.toSafeObject = function () {
     const obj = this.toObject();
+    delete obj.passwordReset;
     delete obj.password;
     delete obj.emailVerificationToken;
     delete obj.emailVerificationExpires;

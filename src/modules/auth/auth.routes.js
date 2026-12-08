@@ -29,6 +29,10 @@ const { body } = require('express-validator');
 const config = require('../../config/config');
 const { authLimiter } = require('../../shared/middlewares/rateLimiter');
 
+const passwordReset = require('./passwordReset.service');
+const catchAsync = require('../../shared/utils/catchAsync');
+const { sendSuccess } = require('../../shared/utils/apiResponse');
+
 const router = Router();
 
 // ── Guard middleware: return 503 when Google credentials are not configured ───
@@ -58,6 +62,19 @@ router.post('/register', authLimiter, registerValidation, validate, authControll
  * @access Public
  */
 router.post('/login', authLimiter, loginValidation, validate, authController.login);
+const resetEmail = () => body('email').isString().bail().trim().isEmail().normalizeEmail();
+router.post('/forgot-password', authLimiter, resetEmail(), validate, catchAsync(async (req, res) => {
+    await passwordReset.requestCode(req.body.email);
+    sendSuccess(res, null, 'If the account is eligible, a recovery code will be sent.');
+}));
+router.post('/reset-password', authLimiter, resetEmail(),
+    body('recoveryToken').isString().bail().matches(/^\d{6}$/),
+    body('password').isString().bail().isLength({ min: 8 }).matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/)
+        .custom(value => Buffer.byteLength(value, 'utf8') <= 72),
+    validate, catchAsync(async (req, res) => {
+        await passwordReset.resetPassword(req.body.email, req.body.recoveryToken, req.body.password);
+        sendSuccess(res, null, 'Password updated.');
+    }));
 router.post('/2fa/generate', authLimiter, authenticate, authController.generate2FASecret);
 router.post('/2fa/enable', authenticate, enable2FAValidation, validate, authController.enable2FA);
 router.post('/2fa/disable', authenticate, disable2FAValidation, validate, authController.disable2FA);
