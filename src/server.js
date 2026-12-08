@@ -9,6 +9,7 @@ const connectDB = require('./config/database');
 const fulfillmentJob = require('./modules/orders/fulfillmentJob');
 const syncProvidersJob = require('./modules/providers/syncProvidersJob');
 const fazerCardsCatalogSyncJob = require('./modules/providers/fazercards/fazercardsCatalogSync.job');
+const fazerCardsLinkedAvailability = require('./modules/providers/fazercards/fazercardsLinkedAvailability.job');
 const providerBalanceMonitor = require('./modules/whatsapp/providerBalanceMonitor.job');
 const { initializeWhatsApp, destroyClient } = require('./modules/whatsapp/whatsapp.service');
 const {
@@ -21,6 +22,7 @@ const backgroundJobs = [
     fulfillmentJob,
     syncProvidersJob,
     fazerCardsCatalogSyncJob,
+    fazerCardsLinkedAvailability,
     providerBalanceMonitor,
 ];
 

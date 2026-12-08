@@ -258,14 +258,15 @@ const catalogFingerprint = (dto = {}) => crypto.createHash('sha256').update(JSON
 })).digest('hex');
 
 const sourceStateForObservedDto = (dto) => dto.available === false
+    || (['GIFTCARDS', 'GAME_KEYS'].includes(dto.familyKey) && dto.stock === 0)
     ? SOURCE_AVAILABILITY.EXPLICITLY_UNAVAILABLE
     : SOURCE_AVAILABILITY.AVAILABLE;
 
-const blockLinkedProductsForSource = async (providerProduct, now) => {
+const blockLinkedProductsForSource = async (providerProduct, now, session = null) => {
     const reason = SOURCE_BLOCK_REASONS[providerProduct.sourceAvailability];
     if (!reason) return;
     const products = await Product.find({ providerProduct: providerProduct._id, deletedAt: null })
-        .select('_id providerExecutionBlocked providerBlockReason sourceAvailabilityBlocked').lean();
+        .select('_id providerExecutionBlocked providerBlockReason sourceAvailabilityBlocked').session(session).lean();
     for (const product of products) {
         const set = {
             status: PRODUCT_STATUSES.UNAVAILABLE,
@@ -275,17 +276,17 @@ const blockLinkedProductsForSource = async (providerProduct, now) => {
             sourceAvailabilityBlockedAt: now,
         };
         // Do not overwrite a different administrator-owned execution block.
-        if (product.providerExecutionBlocked !== true || product.sourceAvailabilityBlocked === true) {
+        if (product.providerExecutionBlocked !== true || (product.sourceAvailabilityBlocked === true && Object.values(SOURCE_BLOCK_REASONS).includes(product.providerBlockReason))) {
             set.providerExecutionBlocked = true;
             set.providerBlockReason = reason;
         }
         await Product.updateOne({
-            _id: product._id,
+            _id: product._id, providerProduct: providerProduct._id, deletedAt: null,
             $or: [
                 { providerExecutionBlocked: product.providerExecutionBlocked },
                 { providerExecutionBlocked: { $exists: false } },
             ],
-        }, { $set: set });
+        }, { $set: set }, { session });
     }
 };
 
@@ -5406,6 +5407,8 @@ const storeManualDeliveredCode = async ({ orderId, code, pin = null, serial = nu
 module.exports = {
     FAZERCARDS_SLUG,
     findFazerCardsProvider,
+    getProviderProductFamilyKey,
+    blockLinkedProductsForSource,
     ensureFazerCardsProvider,
     testConnection,
     getBalance,
