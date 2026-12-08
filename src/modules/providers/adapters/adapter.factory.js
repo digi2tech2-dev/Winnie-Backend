@@ -34,6 +34,7 @@
 const { MockProviderAdapter } = require('./mock.adapter');
 const { RoyalCrownAdapter } = require('./royalCrown.adapter');
 const { TorosfonAdapter } = require('./toros.adapter');
+const { BrandOneCardAdapter } = require('./brandOneCard.adapter');
 const { AlkasrVipAdapter } = require('./alkasr.adapter');
 const { XenaRechargeAdapter } = require('./xenaRecharge.adapter');
 const { FazerCardsAdapter } = require('../fazercards/fazercards.adapter');
@@ -74,6 +75,10 @@ const registry = new Map([
     ['sultan card', AlkasrVipAdapter], // name
     ['sultancard', AlkasrVipAdapter],  // compact
 
+    ['brand-one-card', BrandOneCardAdapter],
+    ['brand one card', BrandOneCardAdapter],
+    ['brandonecard', BrandOneCardAdapter],
+
     ['xena-recharge', XenaRechargeAdapter],
     ['xena recharge', XenaRechargeAdapter],
     ['xenarecharge', XenaRechargeAdapter],
@@ -92,6 +97,7 @@ const registry = new Map([
 
 const adapterTypeRegistry = new Map([
     ['canonical-b2b', CanonicalB2BAdapter],
+    ['brand-one-card', BrandOneCardAdapter],
     ['luban-play', LubanPlayAdapter],
 ]);
 
@@ -181,4 +187,14 @@ const registerAdapter = (providerKey, AdapterClass) => {
     registry.set(providerKey.toLowerCase().trim(), AdapterClass);
 };
 
-module.exports = { getAdapter, getProviderAdapter, registerAdapter };
+const isBrandOneCardProvider = provider => {
+    if (!provider) return false;
+    try {
+        return resolveAdapterClass(provider) === BrandOneCardAdapter;
+    } catch (error) {
+        if (error.code !== 'UNSUPPORTED_PROVIDER') throw error;
+        return false;
+    }
+};
+
+module.exports = { getAdapter, getProviderAdapter, registerAdapter, isBrandOneCardProvider };

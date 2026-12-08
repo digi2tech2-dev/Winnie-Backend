@@ -233,7 +233,7 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
         try { session.endSession(); } catch (_) { /* already ended */ }
     }
 };
-const { getProviderAdapter } = require('../providers/adapters/adapter.factory');
+const { getProviderAdapter, isBrandOneCardProvider } = require('../providers/adapters/adapter.factory');
 const { Provider } = require('../providers/provider.model');
 const { Product } = require('../products/product.model');
 
@@ -630,6 +630,17 @@ const buildLubanFirstPlacementAttempt = (result = {}, kind) => {
 const buildCanonicalProviderIdempotencyKey = (order) => (
     `provider:canonical-b2b:${String(order.orderNumber)}`
 );
+const buildBrandOneCardPlacementKey = order => `provider:brand-one-card:${String(order._id)}`;
+const isBrandOneCardPlacement = order => order.providerIdempotencyKey === buildBrandOneCardPlacementKey(order);
+const placementReference = order => String(isBrandOneCardPlacement(order) ? order._id : order.orderNumber);
+const findReferencePlacementProvider = order => (
+    isBrandOneCardPlacement(order) && order.providerCode
+        ? Provider.findOne({ slug: order.providerCode })
+        : order.productId?.provider ? Provider.findById(order.productId.provider) : Promise.resolve(null)
+);
+const supportsReferenceRecovery = (provider, order) => isBrandOneCardPlacement(order)
+    ? isBrandOneCardProvider(provider)
+    : isCanonicalB2BProvider(provider);
 
 /**
  * A durable Canonical placement claim is deliberately more specific than a
@@ -637,11 +648,11 @@ const buildCanonicalProviderIdempotencyKey = (order) => (
  * POST may already have reached the upstream supplier, including after a
  * process crash. Never let such an order enter a generic failure/refund path.
  */
-const hasCanonicalPlacementUncertainty = (order = {}) => (
+const hasReferencePlacementUncertainty = (order = {}) => (
     order.status === ORDER_STATUS.PROCESSING
     && !order.providerOrderId
     && order.providerStatus === 'PLACEMENT_UNCERTAIN'
-    && order.providerIdempotencyKey === buildCanonicalProviderIdempotencyKey(order)
+    && (order.providerIdempotencyKey === buildCanonicalProviderIdempotencyKey(order) || isBrandOneCardPlacement(order))
 );
 
 const isXenaFulfillmentOrder = (order = {}, providerDoc = null) => {
@@ -1629,9 +1640,9 @@ const moveOrderToManualReview = async (order, statusResult = {}, { reason = 'PRO
     return manualReviewOrder;
 };
 
-const claimCanonicalPlacementAttempt = async (order) => {
-    const referenceId = String(order.orderNumber);
-    const providerIdempotencyKey = buildCanonicalProviderIdempotencyKey(order);
+const claimReferencePlacementAttempt = async (order, brandOneCard, provider) => {
+    const referenceId = String(brandOneCard ? order._id : order.orderNumber);
+    const providerIdempotencyKey = brandOneCard ? buildBrandOneCardPlacementKey(order) : buildCanonicalProviderIdempotencyKey(order);
     const now = new Date();
 
     return Order.findOneAndUpdate(
@@ -1644,6 +1655,7 @@ const claimCanonicalPlacementAttempt = async (order) => {
         {
             $set: {
                 providerIdempotencyKey,
+                ...(brandOneCard && provider?.slug ? { providerCode: provider.slug } : {}),
                 // Persist the conservative state before POST. If this process
                 // stops after dispatch, later work can only reconcile by the
                 // stable upstream reference; it must never re-place.
@@ -1659,9 +1671,9 @@ const claimCanonicalPlacementAttempt = async (order) => {
     );
 };
 
-const buildCanonicalUncertaintyRawResponse = (order, recovery) => ({
+const buildReferenceUncertaintyRawResponse = (order, recovery) => ({
     placement: 'uncertain',
-    referenceId: String(order.orderNumber),
+    referenceId: placementReference(order),
     recovery,
     placementDiagnostic: order.providerRawResponse?.placementDiagnostic ?? order.providerRawResponse ?? null,
 });
@@ -1673,7 +1685,7 @@ const moveCanonicalUnavailablePlacementToManualReview = async (order, reason, me
         providerIdempotencyKey: order.providerIdempotencyKey || buildCanonicalProviderIdempotencyKey(order),
         providerErrorCode: reason,
         providerErrorMessage: message,
-        rawResponse: buildCanonicalUncertaintyRawResponse(order, 'provider_unavailable'),
+        rawResponse: buildReferenceUncertaintyRawResponse(order, 'provider_unavailable'),
         errorMessage: message,
     }, { reason })
 );
@@ -1683,8 +1695,8 @@ const moveCanonicalUnavailablePlacementToManualReview = async (order, reason, me
  * This intentionally never calls placeOrder(), so it is safe after any
  * unknown placement outcome or process interruption.
  */
-const recoverCanonicalUncertainPlacement = async (order, adapter, { countRetry = false } = {}) => {
-    const referenceId = String(order.orderNumber);
+const recoverUncertainPlacementByReference = async (order, adapter, { countRetry = false } = {}) => {
+    const referenceId = placementReference(order);
     const defer = async (recovery) => {
         const now = new Date();
         const retryCount = Number(order.retryCount || 0) + (countRetry ? 1 : 0);
@@ -1692,7 +1704,7 @@ const recoverCanonicalUncertainPlacement = async (order, adapter, { countRetry =
             providerOrderId: null,
             providerStatus: 'PLACEMENT_UNCERTAIN',
             providerIdempotencyKey: order.providerIdempotencyKey || buildCanonicalProviderIdempotencyKey(order),
-            rawResponse: buildCanonicalUncertaintyRawResponse(order, recovery),
+            rawResponse: buildReferenceUncertaintyRawResponse(order, recovery),
             errorMessage: null,
         };
 
@@ -1700,7 +1712,7 @@ const recoverCanonicalUncertainPlacement = async (order, adapter, { countRetry =
             const reviewOrder = await moveOrderToManualReview(order, {
                 ...statusResult,
                 retryCount,
-            }, { reason: 'CANONICAL_B2B_PLACEMENT_UNRESOLVED' });
+            }, { reason: isBrandOneCardPlacement(order) ? 'BRAND_ONE_CARD_PLACEMENT_UNRESOLVED' : 'CANONICAL_B2B_PLACEMENT_UNRESOLVED' });
             return { action: 'manualReview', order: reviewOrder };
         }
 
@@ -2001,12 +2013,10 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     // This must run before generic provider resolution. A persisted Canonical
     // claim means an upstream POST may already exist, so an inactive/deleted
     // provider is not evidence of rejection and must never trigger a refund.
-    if (hasCanonicalPlacementUncertainty(order)) {
-        const claimedProvider = order.productId?.provider
-            ? await Provider.findById(order.productId.provider).catch(() => null)
-            : null;
+    if (hasReferencePlacementUncertainty(order)) {
+        const claimedProvider = await findReferencePlacementProvider(order).catch(() => null);
 
-        if (!claimedProvider || !claimedProvider.isActive || !isCanonicalB2BProvider(claimedProvider)) {
+        if (!claimedProvider || !claimedProvider.isActive || !supportsReferenceRecovery(claimedProvider, order)) {
             const reason = !claimedProvider
                 ? 'CANONICAL_B2B_PROVIDER_MISSING'
                 : !claimedProvider.isActive
@@ -2023,7 +2033,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
 
         try {
             const adapter = provider || getProviderAdapter(claimedProvider);
-            const recovery = await recoverCanonicalUncertainPlacement(order, adapter);
+            const recovery = await recoverUncertainPlacementByReference(order, adapter);
             return {
                 order: recovery.order || await Order.findById(orderId),
                 placed: false,
@@ -2151,7 +2161,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     try {
         if (order.productId?.providerProduct) {
             providerProduct = await ProviderProduct.findById(order.productId.providerProduct)
-                .select('externalProductId rawPayload providerCode familyKey category categoryName offerId offerName fulfillmentMode supportLevel executionBlocked isSupported isBlocked blockReason requiredFields costPrice rawPrice currency stock minQty maxQty sourceAvailability sourceAvailabilityReason')
+                .select('externalProductId rawPayload providerCode familyKey category categoryName offerId offerName fulfillmentMode supportLevel executionBlocked isSupported isBlocked blockReason requiredFields costPrice rawPrice currency stock minQty maxQty isActive available sourceAvailability sourceAvailabilityReason')
                 .lean();
             externalProductId = providerProduct?.externalProductId ?? null;
         }
@@ -2166,7 +2176,8 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     const genericMappedCustomerFields = buildProviderParams(order, order.productId, providerProduct);
     const stableOrderUuid = order.idempotencyKey || order._id.toString();
     const isXenaOrder = isXenaFulfillmentOrder(order, resolvedProviderDoc);
-    const isCanonicalOrder = isCanonicalB2BProvider(resolvedProviderDoc);
+    const isBrandOneCard = isBrandOneCardProvider(resolvedProviderDoc);
+    const usesReferenceRecovery = isCanonicalB2BProvider(resolvedProviderDoc) || isBrandOneCard;
     const isFazerOrder = isFazerCardsOrder(order.productId, providerProduct);
     const isLubanOrder = isLubanPlayProvider(resolvedProviderDoc, order);
     const mappedCustomerFields = isLubanOrder
@@ -2199,8 +2210,8 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     // A persisted Canonical claim means a POST may already have reached the
     // upstream provider. Reconcile only by the stable orderNumber reference;
     // never issue a replacement placement request.
-    if (isCanonicalOrder && (order.providerStatus === 'PLACEMENT_UNCERTAIN' || order.providerIdempotencyKey)) {
-        const recovery = await recoverCanonicalUncertainPlacement(order, resolvedProvider);
+    if (usesReferenceRecovery && (order.providerStatus === 'PLACEMENT_UNCERTAIN' || order.providerIdempotencyKey)) {
+        const recovery = await recoverUncertainPlacementByReference(order, resolvedProvider);
         return {
             order: recovery.order || await Order.findById(orderId),
             placed: false,
@@ -2208,15 +2219,15 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         };
     }
 
-    let canonicalPlacementClaim = null;
-    if (isCanonicalOrder) {
-        canonicalPlacementClaim = await claimCanonicalPlacementAttempt(order);
-        if (!canonicalPlacementClaim) {
+    let referencePlacementClaim = null;
+    if (usesReferenceRecovery) {
+        referencePlacementClaim = await claimReferencePlacementAttempt(order, isBrandOneCard, resolvedProviderDoc);
+        if (!referencePlacementClaim) {
             const currentOrder = await Order.findById(orderId);
             if (currentOrder?.status === ORDER_STATUS.PROCESSING &&
                 !currentOrder.providerOrderId &&
                 (currentOrder.providerStatus === 'PLACEMENT_UNCERTAIN' || currentOrder.providerIdempotencyKey)) {
-                const recovery = await recoverCanonicalUncertainPlacement(currentOrder, resolvedProvider);
+                const recovery = await recoverUncertainPlacementByReference(currentOrder, resolvedProvider);
                 return {
                     order: recovery.order || await Order.findById(orderId),
                     placed: false,
@@ -2368,29 +2379,32 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
             console.log(`[Fulfillment] Placing order ${orderId} with provider…`);
         }
 
-        result = isCanonicalOrder
+        result = usesReferenceRecovery
             ? await resolvedProvider.placeOrder({
                 externalProductId: String(externalProductId),
                 quantity: order.quantity,
-                referenceId: String(order.orderNumber),
-                params: mappedCustomerFields,
+                referenceId: placementReference(referencePlacementClaim),
+                params: isBrandOneCard
+                    ? applyProviderMapping(order.customerInput?.values || {}, _plainMapping(order.productId?.providerMapping))
+                    : mappedCustomerFields,
+                ...(isBrandOneCard ? { providerProduct } : {}),
             })
             : await resolvedProvider.placeOrder(placementParams);
         }
         }
     } catch (err) {
-        if (isCanonicalOrder) {
-            // A thrown Canonical placement error has an unknown remote outcome.
+        if (usesReferenceRecovery) {
+            // A thrown placement error has an unknown remote outcome.
             // Keep diagnostics intentionally small and never retain request data.
             result = {
                 success: true,
                 providerOrderId: null,
                 providerStatus: 'PLACEMENT_UNCERTAIN',
                 unifiedStatus: 'PENDING',
-                referenceId: String(order.orderNumber),
+                referenceId: placementReference(referencePlacementClaim || order),
                 rawResponse: {
                     placement: 'uncertain',
-                    referenceId: String(order.orderNumber),
+                    referenceId: placementReference(referencePlacementClaim || order),
                     transportCode: typeof err?.code === 'string' ? err.code : null,
                     httpStatus: Number(err?.response?.status ?? err?.statusCode) || null,
                 },
@@ -2566,20 +2580,20 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     let refundIssued = false;
     const now = new Date();
 
-    if (isCanonicalOrder && result?.providerStatus === 'PLACEMENT_UNCERTAIN' && !result.providerOrderId) {
+    if (usesReferenceRecovery && result?.providerStatus === 'PLACEMENT_UNCERTAIN' && !result.providerOrderId) {
         const uncertainOrder = await Order.findByIdAndUpdate(orderId, {
             $set: {
                 status: ORDER_STATUS.PROCESSING,
                 ...buildProviderResultUpdate({
                     ...result,
-                    providerIdempotencyKey: canonicalPlacementClaim?.providerIdempotencyKey
+                    providerIdempotencyKey: referencePlacementClaim?.providerIdempotencyKey
                         || order.providerIdempotencyKey
                         || buildCanonicalProviderIdempotencyKey(order),
                 }),
                 lastCheckedAt: now,
             },
         }, { new: true });
-        const recovery = await recoverCanonicalUncertainPlacement(uncertainOrder, resolvedProvider);
+        const recovery = await recoverUncertainPlacementByReference(uncertainOrder, resolvedProvider);
         return {
             order: recovery.order || await Order.findById(orderId),
             placed: false,
@@ -2621,7 +2635,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
             product: order.productId,
             providerProduct,
             adapter: resolvedProvider,
-            providerIdempotencyKey: canonicalPlacementClaim?.providerIdempotencyKey,
+            providerIdempotencyKey: referencePlacementClaim?.providerIdempotencyKey,
             auditContext,
             actorId,
             actorRole,
@@ -2835,12 +2849,8 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         const claimedProvider = claimedOrder?.productId?.provider
             ? await Provider.findById(claimedOrder.productId.provider).catch(() => null)
             : null;
-        if (isCanonicalB2BProvider(claimedProvider) &&
-            claimedOrder?.status === ORDER_STATUS.PROCESSING &&
-            !claimedOrder.providerOrderId &&
-            claimedOrder.providerIdempotencyKey === buildCanonicalProviderIdempotencyKey(claimedOrder) &&
-            claimedOrder.providerStatus === 'PLACEMENT_UNCERTAIN') {
-            console.error(`[Fulfillment] Canonical recovery crash for order ${orderId}; retaining placement uncertainty:`, fatalErr.message);
+        if (claimedOrder && hasReferencePlacementUncertainty(claimedOrder)) {
+            console.error(`[Fulfillment] Reference recovery crash for order ${orderId}; retaining placement uncertainty:`, fatalErr.message);
             return { order: claimedOrder, placed: false, refunded: claimedOrder.refunded === true };
         }
 
@@ -3356,7 +3366,7 @@ const _escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * resolved through the current Product -> Provider relationship because their
  * providerCode is allowed to be null or administrator-defined.
  */
-const pollCanonicalUncertainPlacements = async (providerOverride, stats) => {
+const pollUncertainPlacementsByReference = async (providerOverride, stats) => {
     const candidates = await Order.find({
         status: ORDER_STATUS.PROCESSING,
         executionType: ORDER_EXECUTION_TYPES.AUTOMATIC,
@@ -3367,8 +3377,8 @@ const pollCanonicalUncertainPlacements = async (providerOverride, stats) => {
     const processedIds = new Set();
     for (const order of candidates) {
         const providerId = order.productId?.provider;
-        if (!providerId) {
-            if (hasCanonicalPlacementUncertainty(order)) {
+        if (!(isBrandOneCardPlacement(order) && order.providerCode) && !providerId) {
+            if (hasReferencePlacementUncertainty(order)) {
                 await moveCanonicalUnavailablePlacementToManualReview(
                     order,
                     'CANONICAL_B2B_PROVIDER_MISSING',
@@ -3382,9 +3392,9 @@ const pollCanonicalUncertainPlacements = async (providerOverride, stats) => {
         }
 
         try {
-            const providerDoc = await Provider.findById(providerId);
-            if (!providerDoc?.isActive || !isCanonicalB2BProvider(providerDoc)) {
-                if (hasCanonicalPlacementUncertainty(order)) {
+            const providerDoc = await findReferencePlacementProvider(order);
+            if (!providerDoc?.isActive || !supportsReferenceRecovery(providerDoc, order)) {
+                if (hasReferencePlacementUncertainty(order)) {
                     const reason = !providerDoc
                         ? 'CANONICAL_B2B_PROVIDER_MISSING'
                         : !providerDoc.isActive
@@ -3404,7 +3414,7 @@ const pollCanonicalUncertainPlacements = async (providerOverride, stats) => {
             }
 
             const adapter = providerOverride || getProviderAdapter(providerDoc);
-            const recovery = await recoverCanonicalUncertainPlacement(order, adapter, { countRetry: true });
+            const recovery = await recoverUncertainPlacementByReference(order, adapter, { countRetry: true });
             processedIds.add(String(order._id));
             stats.checked++;
             if (recovery.action === 'completed') stats.completed++;
@@ -3511,7 +3521,7 @@ const pollLubanUncertainPlacements = async (providerOverride, stats) => {
 const pollProcessingOrders = async (providerOverride = null) => {
     const stats = { checked: 0, completed: 0, failed: 0, pending: 0, manualReview: 0, errors: [] };
 
-    const canonicalReferencePolledOrderIds = await pollCanonicalUncertainPlacements(providerOverride, stats);
+    const referencePolledOrderIds = await pollUncertainPlacementsByReference(providerOverride, stats);
     const lubanReferencePolledOrderIds = await pollLubanUncertainPlacements(providerOverride, stats);
 
     const xenaOrdersMissingProviderId = await Order.find({
@@ -3561,7 +3571,7 @@ const pollProcessingOrders = async (providerOverride = null) => {
     // A reference recovery that just found a provider ID already applied this
     // cycle's status; don't immediately count it again in the legacy batch.
     const alreadyReferencePolled = new Set([
-        ...canonicalReferencePolledOrderIds,
+        ...referencePolledOrderIds,
         ...lubanReferencePolledOrderIds,
     ]);
     if (alreadyReferencePolled.size) {
