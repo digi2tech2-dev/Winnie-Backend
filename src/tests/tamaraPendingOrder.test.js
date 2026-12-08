@@ -145,6 +145,70 @@ describe('Tamara pending order snapshot', () => {
         });
     });
 
+    it('sends SAR and authorises with the saved Saudi key after the customer changes address', async () => {
+        const config = require('../config/config').payments.tamara;
+        const previous = { ...config };
+        const env = { ...process.env };
+        const axios = require('axios');
+        const jwt = require('jsonwebtoken');
+        const { processTamaraWebhook } = require('../modules/payments/tamara/tamara.webhook.service');
+        const post = jest.fn().mockResolvedValue({ data: {
+            order_id: 'sa-order', checkout_id: 'sa-checkout', checkout_url: 'https://example.test/pay',
+        } });
+        const transport = jest.spyOn(axios, 'create').mockReturnValue({ post });
+        try {
+            process.env.TAMARA_ENABLED = 'true';
+            config.notificationTokens = { AE: 'test-notification-ae', SA: 'test-notification-sa' };
+            config.apiTokens = { AE: 'test-ae', SA: 'test-sa' };
+            config.markets = [{ countryCode: 'AE', currency: 'AED' }, { countryCode: 'SA', currency: 'SAR' }];
+            await Currency.create({ code: 'SAR', name: 'Saudi Riyal', symbol: 'SAR', platformRate: 3.75, purchaseRate: 3.75, isActive: true });
+            invalidateCurrencyCache('SAR');
+            const customer = await createCustomer({ groupId: group._id, walletBalance: 0, currency: 'AED' });
+            const product = await createProduct({ basePrice: 10, finalPrice: 10 });
+            const quote = await orderService.quoteOrder({ userId: customer._id, productId: product._id,
+                quantity: 1, settlementCurrency: 'SAR', paymentMethod: 'TAMARA' });
+            const input = { userId: customer._id, productId: product._id, quantity: 1, quoteId: quote.quoteId,
+                idempotencyKey: 'regional', shippingAddress: { firstName: 'Test', lastName: 'Customer',
+                    line1: 'Test Road', city: 'Riyadh', region: 'Riyadh', countryCode: 'SA', phone: '+966500000000' } };
+            const first = await createTamaraOrderCheckout(input);
+            expect(first).toMatchObject({ orderStatus: ORDER_STATUS.PENDING_PAYMENT, currency: 'SAR' });
+            expect(post).toHaveBeenCalledWith('/checkout', expect.objectContaining({
+                country_code: 'SA', total_amount: { currency: 'SAR', amount: 37.5 },
+                billing_address: expect.objectContaining({ country_code: 'SA' }),
+                items: [expect.objectContaining({ total_amount: { currency: 'SAR', amount: 37.5 } })],
+            }));
+            expect(await createTamaraOrderCheckout({ ...input, shippingAddress: { ...input.shippingAddress, countryCode: 'AE' } }))
+                .toMatchObject({ idempotent: true, paymentId: first.paymentId });
+            expect((await freshUser(customer._id)).tamaraProfile.countryCode).toBe('AE');
+            const signFor = market => jwt.sign({ scope: 'webhook' },
+                config.notificationTokens[market], { algorithm: 'HS256', issuer: 'Tamara' });
+            const execute = jest.fn();
+            const webhook = (token, eventType) => ({
+                query: { tamaraToken: token }, headers: { authorization: `Bearer ${token}` },
+                payload: { order_id: 'sa-order', order_reference_id: first.orderId, event_type: eventType }, execute,
+            });
+            for (const eventType of ['order_approved', 'order_authorised']) {
+                await expect(processTamaraWebhook(webhook(signFor('AE'), eventType)))
+                    .rejects.toMatchObject({ code: 'TAMARA_WEBHOOK_MARKET_MISMATCH' });
+            }
+            expect(post).toHaveBeenCalledTimes(1);
+            expect(execute).not.toHaveBeenCalled();
+            const approved = webhook(signFor('SA'), 'order_approved');
+            await processTamaraWebhook(approved);
+            await processTamaraWebhook(approved);
+            expect(post).toHaveBeenCalledTimes(2);
+            expect(post).toHaveBeenLastCalledWith('/orders/sa-order/authorise');
+            expect(transport.mock.calls.map(([options]) => options.headers.Authorization)).toEqual(['Bearer test-sa', 'Bearer test-sa']);
+            expect(execute).not.toHaveBeenCalled();
+            expect(await countTransactions(customer._id)).toBe(0);
+        } finally {
+            transport.mockRestore();
+            Object.assign(config, previous);
+            process.env = env;
+            invalidateCurrencyCache('SAR');
+        }
+    });
+
     it('stores only safe diagnostics when Tamara rejects checkout creation', async () => {
         const customer = await createCustomer({ groupId: group._id, walletBalance: 0, currency: 'USD' });
         const product = await createProduct({ basePrice: 10, finalPrice: 10 });

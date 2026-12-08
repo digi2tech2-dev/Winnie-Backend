@@ -39,7 +39,9 @@ describe('Tamara checkout client response validation', () => {
         process.env.TAMARA_ENABLED = 'true';
         process.env.TAMARA_ENV = 'production';
         process.env.TAMARA_API_BASE_URL = 'https://api.tamara.co';
-        process.env.TAMARA_API_TOKEN = 'test-api-token';
+        const settings = require('../config/config').payments.tamara;
+        const previousKeys = settings.apiTokens;
+        settings.apiTokens = { AE: 'test-api-token' };
         process.env.TAMARA_RETURN_URL = 'https://winniehub.ae/payment/tamara/return';
         process.env.TAMARA_CANCEL_URL = 'https://winniehub.ae/payment/tamara/cancel';
 
@@ -53,7 +55,7 @@ describe('Tamara checkout client response validation', () => {
             }),
         };
 
-        await expect(createCheckoutSession({ payload: {}, httpClient })).rejects.toMatchObject({
+        await expect(createCheckoutSession({ payload: { country_code: 'AE', total_amount: { currency: 'AED' } }, httpClient })).rejects.toMatchObject({
             code: 'TAMARA_CHECKOUT_REJECTED',
             httpStatus: 401,
             providerCode: 'invalid_credentials',
@@ -62,6 +64,7 @@ describe('Tamara checkout client response validation', () => {
             providerResponseShape: 'object:code,message',
         });
 
+        settings.apiTokens = previousKeys;
         process.env = savedEnvironment;
     });
 
@@ -69,5 +72,53 @@ describe('Tamara checkout client response validation', () => {
         expect(classifyProviderMessage('total_amount_invalid_limit')).toBe('AMOUNT_LIMIT');
         expect(classifyProviderMessage({ errors: { details: ['consumer_invalid_phone_number'] } })).toBe('PHONE_INVALID');
         expect(classifyProviderMessage({ error: { message: 'payment_type is required' } })).toBe('PAYMENT_TYPE_REQUIRED');
+    });
+});
+
+describe('regional merchant credentials', () => {
+    const axios = require('axios');
+    const settings = require('../config/config').payments.tamara;
+    const { authoriseOrder, captureOrder, cancelOrder, refundOrder } = require('../modules/payments/tamara/tamara.client');
+    const previous = { ...settings };
+    const env = { ...process.env };
+    let transport;
+    beforeEach(() => {
+        process.env.TAMARA_ENABLED = 'true';
+        process.env.TAMARA_API_TOKEN = 'unused-legacy-test-key';
+        settings.apiTokens = { AE: 'test-ae', SA: 'test-sa' };
+        settings.markets = [{ countryCode: 'AE', currency: 'AED' }, { countryCode: 'SA', currency: 'SAR' }];
+        transport = jest.spyOn(axios, 'create').mockReturnValue({
+            post: jest.fn().mockResolvedValue({ data: { order_id: 'test-order', checkout_id: 'test-checkout', checkout_url: 'https://example.test/pay' } }),
+        });
+    });
+    afterEach(() => {
+        Object.assign(settings, previous);
+        process.env = { ...env };
+        jest.restoreAllMocks();
+    });
+    it.each([['AE', 'AED', 'test-ae'], ['SA', 'SAR', 'test-sa']])('uses the %s key for every operation', async (country, currency, key) => {
+        const order = { tamaraMarket: country, currency };
+        const payment = { gatewayPaymentId: 'test-order', shippingAddress: { countryCode: country }, currency };
+        const payload = { country_code: country, total_amount: { currency } };
+        await createCheckoutSession({ payload });
+        for (const action of [authoriseOrder, captureOrder, cancelOrder, refundOrder]) await action({ order, payment, payload });
+        expect(transport).toHaveBeenCalledTimes(5);
+        for (const [options] of transport.mock.calls) expect(options.headers.Authorization).toBe(`Bearer ${key}`);
+    });
+    it('never borrows the AE or legacy credential for a Saudi order', async () => {
+        delete settings.apiTokens.SA;
+        const order = { currency: 'SAR' };
+        const payment = { currency: 'SAR', shippingAddress: { countryCode: 'SA' } };
+        await expect(authoriseOrder({ payment, order })).rejects.toMatchObject({ code: 'TAMARA_MARKET_KEY_MISSING' });
+        await expect(createCheckoutSession({ payload: { country_code: 'SA', total_amount: { currency: 'SAR' } } }))
+            .rejects.toMatchObject({ code: 'TAMARA_MARKET_KEY_MISSING' });
+        expect(transport).not.toHaveBeenCalled();
+    });
+    it('holds a historical Saudi address charged in AED and an unidentifiable old payment for review', async () => {
+        for (const shippingAddress of [{ countryCode: 'SA' }, {}]) {
+            await expect(refundOrder({ payment: { currency: 'AED', shippingAddress }, order: { currency: 'AED' } }))
+                .rejects.toMatchObject({ code: 'TAMARA_MARKET_REVIEW_REQUIRED' });
+        }
+        expect(transport).not.toHaveBeenCalled();
     });
 });
