@@ -15,7 +15,7 @@ const { User } = require('../../users/user.model');
 const config = require('../../../config/config');
 const { BusinessRuleError, ConflictError, NotFoundError } = require('../../../shared/errors/AppError');
 const { normalizeTamaraAddress } = require('./tamara.address');
-const { assertTamaraMarketEligibility } = require('./tamara.market');
+const { assertTamaraMarketEligibility, savedTamaraMarket } = require('./tamara.market');
 const { buildTamaraCheckoutPayload } = require('./tamara.checkout');
 const { createCheckoutSession, getTamaraConfig } = require('./tamara.client');
 
@@ -143,7 +143,6 @@ const createTamaraOrderCheckout = async ({
     tamaraRuntimeConfig = null,
     createSession = createCheckoutSession,
 } = {}) => {
-    const runtime = tamaraRuntimeConfig || getTamaraConfig();
     const address = normalizeTamaraAddress(shippingAddress);
     const market = assertTamaraMarketEligibility({
         markets: config.payments.tamara.markets,
@@ -152,19 +151,27 @@ const createTamaraOrderCheckout = async ({
     });
     await saveTamaraProfile(userId, address);
 
-    const { order } = await orderService.createPendingTamaraOrder({
+    const { order, idempotent } = await orderService.createPendingTamaraOrder({
         userId,
         productId,
         quantity,
         quoteId,
         orderFieldsValues,
         tamaraCurrency: market.currency,
+        tamaraMarket: market.countryCode,
         idempotencyKey,
         auditContext,
         requireQuoteConsent: true,
     });
 
-    let payment = await getOrCreatePayment({ order, shippingAddress: address, idempotencyKey });
+    let payment = idempotent ? await Payment.findOne({ orderId: order._id }) : null;
+    if (!payment) {
+        if (order.tamaraMarket !== market.countryCode || order.currency !== market.currency) {
+            throw new BusinessRuleError(CHECKOUT_RECONCILIATION_MESSAGE, 'TAMARA_MARKET_REVIEW_REQUIRED');
+        }
+        payment = await getOrCreatePayment({ order, shippingAddress: address, idempotencyKey });
+    }
+    const countryCode = savedTamaraMarket(payment, order);
     if (payment.checkoutCreationState === 'CREATED' && payment.checkoutUrl) {
         return { ...serializeCheckout(payment, order), idempotent: true };
     }
@@ -183,12 +190,13 @@ const createTamaraOrderCheckout = async ({
     if (!product) throw new NotFoundError('Product');
     if (!customer) throw new NotFoundError('User');
 
+    const runtime = tamaraRuntimeConfig || getTamaraConfig(countryCode);
     const payload = buildTamaraCheckoutPayload({
         markets: config.payments.tamara.markets,
         order,
         product,
         customer,
-        shippingAddress: address,
+        shippingAddress: payment.shippingAddress,
         merchantUrls: {
             success: withOrderReference(runtime.returnUrl, order._id),
             cancel: withOrderReference(runtime.cancelUrl, order._id),

@@ -1,11 +1,14 @@
 'use strict';
 
 const crypto = require('crypto');
+const { isObjectIdOrHexString } = require('mongoose');
 const { Payment } = require('../payment.model');
 const { PaymentWebhookEvent, PAYMENT_WEBHOOK_EVENT_STATUSES } = require('../paymentWebhookEvent.model');
 const { PAYMENT_GATEWAYS, PAYMENT_STATUSES } = require('../payment.constants');
 const { Order, ORDER_STATUS, ORDER_PAYMENT_METHODS } = require('../../orders/order.model');
 const { verifyTamaraNotification, normalizeTamaraWebhook } = require('./tamara.webhook');
+const { AppError } = require('../../../shared/errors/AppError');
+const { savedTamaraMarket } = require('./tamara.market');
 const { authoriseOrder } = require('./tamara.client');
 const { executeOrder } = require('../../orders/orderFulfillment.service');
 
@@ -15,8 +18,27 @@ const processTamaraWebhook = async ({
     payload = {}, headers = {}, query = {}, rawBody = null,
     authorise = authoriseOrder, execute = executeOrder,
 } = {}) => {
-    const claims = verifyTamaraNotification({ headers, query });
+    const { claims, verifiedMarket } = verifyTamaraNotification({ headers, query });
     const eventData = normalizeTamaraWebhook(payload);
+    const payment = isObjectIdOrHexString(eventData.orderReferenceId) ? await Payment.findOne({
+        orderId: eventData.orderReferenceId,
+        gateway: PAYMENT_GATEWAYS.TAMARA,
+        gatewayPaymentId: eventData.tamaraOrderId,
+    }) : null;
+    const savedOrder = payment ? await Order.findById(payment.orderId).select('tamaraMarket currency') : null;
+    let marketReviewError;
+    if (payment) {
+        let originalMarket;
+        try {
+            originalMarket = savedTamaraMarket(payment, savedOrder);
+        } catch (error) {
+            if (error.code !== 'TAMARA_MARKET_REVIEW_REQUIRED') throw error;
+            marketReviewError = error;
+        }
+        if (originalMarket && originalMarket !== verifiedMarket) {
+            throw new AppError('Tamara notification does not match the order market.', 401, 'TAMARA_WEBHOOK_MARKET_MISMATCH');
+        }
+    }
     const payloadHash = hash(rawBody?.toString('utf8') || JSON.stringify(payload));
     const dedupeKey = `tamara:${eventData.tamaraOrderId}:${eventData.eventType}:${payloadHash}`;
     const now = new Date();
@@ -66,11 +88,7 @@ const processTamaraWebhook = async ({
         }
     }
 
-    const payment = await Payment.findOne({
-        gateway: PAYMENT_GATEWAYS.TAMARA,
-        gatewayPaymentId: eventData.tamaraOrderId,
-    });
-    if (!payment || String(payment.orderId) !== eventData.orderReferenceId) {
+    if (!payment) {
         event.status = PAYMENT_WEBHOOK_EVENT_STATUSES.UNMATCHED;
         event.processingStatus = 'UNMATCHED';
         event.processedAt = new Date();
@@ -80,10 +98,11 @@ const processTamaraWebhook = async ({
 
     try {
         event.paymentId = payment._id;
+        if (marketReviewError) throw marketReviewError;
         const tamaraMetadata = payment.metadata?.tamara || {};
 
         if (eventData.eventType === 'order_approved') {
-            const authorised = await authorise({ tamaraOrderId: eventData.tamaraOrderId });
+            const authorised = await authorise({ payment, order: savedOrder });
             payment.metadata = {
                 ...(payment.metadata || {}),
                 tamara: { ...tamaraMetadata, approvedAt: now, authorisationRequestedAt: now, providerStatus: authorised.providerStatus },
@@ -183,6 +202,16 @@ const processTamaraWebhook = async ({
         await event.save();
         return { accepted: true, duplicate: false, event, payment, verification: { issuer: claims.iss }, eventData };
     } catch (error) {
+        if (error.code === 'TAMARA_MARKET_REVIEW_REQUIRED') {
+            await Order.updateOne({ _id: payment.orderId, status: ORDER_STATUS.PENDING_PAYMENT },
+                { $set: { status: ORDER_STATUS.MANUAL_REVIEW, rejectionReason: error.message } });
+            event.status = PAYMENT_WEBHOOK_EVENT_STATUSES.IGNORED;
+            event.processingStatus = 'MARKET_REVIEW_REQUIRED';
+            event.errorCode = error.code;
+            event.processedAt = new Date();
+            await event.save();
+            return { accepted: true, duplicate: false, event, payment, verification: { issuer: claims.iss }, eventData };
+        }
         event.status = PAYMENT_WEBHOOK_EVENT_STATUSES.FAILED;
         event.processingStatus = 'FAILED';
         event.errorCode = error?.code || 'TAMARA_WEBHOOK_PROCESSING_FAILED';

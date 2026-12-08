@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { Payment } = require('../payment.model');
 const { Order, ORDER_STATUS, ORDER_PAYMENT_METHODS } = require('../../orders/order.model');
 const { PAYMENT_GATEWAYS } = require('../payment.constants');
+const { savedTamaraMarket } = require('./tamara.market');
 const { captureOrder, cancelOrder } = require('./tamara.client');
 
 const settlementSnapshot = (payment, order) => {
@@ -41,9 +42,11 @@ const reconcileTamaraSettlements = async ({ limit = 50, capture = captureOrder, 
         if (!claimed) { stats.skipped += 1; continue; }
 
         try {
+            savedTamaraMarket(claimed, order);
             const snapshot = settlementSnapshot(claimed, order);
             if (order.status === ORDER_STATUS.COMPLETED) {
                 await capture({
+                    payment: claimed, order,
                     payload: {
                         order_id: claimed.gatewayPaymentId,
                         total_amount: snapshot.totalAmount,
@@ -61,7 +64,7 @@ const reconcileTamaraSettlements = async ({ limit = 50, capture = captureOrder, 
                 stats.captured += 1;
             } else {
                 await cancel({
-                    tamaraOrderId: claimed.gatewayPaymentId,
+                    payment: claimed, order,
                     payload: {
                         total_amount: snapshot.totalAmount,
                         shipping_amount: snapshot.shippingAmount,
@@ -72,8 +75,8 @@ const reconcileTamaraSettlements = async ({ limit = 50, capture = captureOrder, 
                 await Payment.updateOne({ _id: claimed._id, settlementOwner: owner }, { $set: { settlementState: 'CANCELED', settledAt: new Date() }, $unset: { settlementOwner: 1 } });
                 stats.canceled += 1;
             }
-        } catch (_) {
-            await Payment.updateOne({ _id: claimed._id, settlementOwner: owner }, { $set: { settlementState: 'AMBIGUOUS' }, $unset: { settlementOwner: 1 } });
+        } catch (error) {
+            await Payment.updateOne({ _id: claimed._id, settlementOwner: owner }, { $set: { settlementState: 'AMBIGUOUS', 'metadata.tamaraSettlementFailure': error.code || 'TAMARA_SETTLEMENT_FAILED' }, $unset: { settlementOwner: 1 } });
             stats.ambiguous += 1;
         }
     }

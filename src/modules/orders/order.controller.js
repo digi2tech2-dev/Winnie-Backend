@@ -62,7 +62,7 @@ const quoteOrder = catchAsync(async (req, res) => {
 
 const quoteTamaraOrder = catchAsync(async (req, res) => {
     // Do not advertise a payment method whose server credentials are absent.
-    getTamaraConfig();
+
     const countryCode = String(req.body.countryCode || 'AE').trim().toUpperCase();
     const configuredMarket = config.payments.tamara.markets.find((market) => market.countryCode === countryCode);
     const market = assertTamaraMarketEligibility({
@@ -70,6 +70,7 @@ const quoteTamaraOrder = catchAsync(async (req, res) => {
         countryCode,
         currency: configuredMarket?.currency,
     });
+    getTamaraConfig(market.countryCode);
     const quote = await orderService.quoteOrder({
         userId: req.user._id,
         productId: req.body.productId,

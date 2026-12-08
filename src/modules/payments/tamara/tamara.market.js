@@ -6,6 +6,23 @@ const DEFAULT_TAMARA_MARKETS = Object.freeze([
     Object.freeze({ countryCode: 'AE', currency: 'AED' }),
 ]);
 
+const settlementCurrencies = Object.freeze({ AE: 'AED', SA: 'SAR' });
+
+// Existing payments predate the explicit market. Their checkout address was
+// stored on the payment; a customer's mutable profile is never evidence.
+const savedTamaraMarket = (payment, order) => {
+    const addressCountry = payment?.shippingAddress?.countryCode;
+    const country = order?.tamaraMarket || addressCountry;
+    const currency = settlementCurrencies[country];
+    const snapshotCurrency = payment?.metadata?.tamara?.checkoutSnapshot?.totalAmount?.currency;
+    if (!Object.hasOwn(settlementCurrencies, country) || (addressCountry && addressCountry !== country)
+        || order?.currency !== currency || payment?.currency !== currency
+        || (snapshotCurrency && snapshotCurrency !== currency)) {
+        throw new BusinessRuleError('Saved Tamara checkout market needs review.', 'TAMARA_MARKET_REVIEW_REQUIRED');
+    }
+    return country;
+};
+
 const MARKET_PATTERN = /^([A-Z]{2}):([A-Z]{3})$/;
 
 const parseTamaraMarkets = (value) => {
@@ -50,7 +67,7 @@ const assertTamaraMarketEligibility = ({ markets, countryCode, currency } = {}) 
         );
     }
 
-    if (market.currency !== normalizedCurrency) {
+    if (market.currency !== normalizedCurrency || settlementCurrencies[normalizedCountry] !== normalizedCurrency) {
         throw new BusinessRuleError(
             `Tamara checkout currency must be ${market.currency} for ${market.countryCode}.`,
             'TAMARA_CURRENCY_NOT_SUPPORTED'
@@ -61,6 +78,7 @@ const assertTamaraMarketEligibility = ({ markets, countryCode, currency } = {}) 
 };
 
 module.exports = {
+    savedTamaraMarket,
     DEFAULT_TAMARA_MARKETS,
     parseTamaraMarkets,
     getTamaraMarketForCountry,

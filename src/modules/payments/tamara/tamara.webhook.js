@@ -24,8 +24,12 @@ const getBearer = (authorization) => {
 };
 
 const verifyTamaraNotification = ({ query = {}, headers = {} } = {}) => {
-    const secret = trim(process.env.TAMARA_NOTIFICATION_TOKEN || config.payments.tamara?.notificationToken);
-    if (!secret) throw new AppError('Tamara webhook is not configured.', 503, 'TAMARA_WEBHOOK_CONFIGURATION_ERROR');
+    const tokens = config.payments.tamara.notificationTokens;
+    const secrets = ['AE', 'SA'].map(country => [country, trim(tokens[country])])
+        .filter(([, secret]) => secret);
+    if (!secrets.length || (secrets.length === 2 && secrets[0][1] === secrets[1][1])) {
+        throw new AppError('Tamara webhook credentials require distinct keys per market.', 503, 'TAMARA_WEBHOOK_CONFIGURATION_ERROR');
+    }
 
     const queryToken = trim(query.tamaraToken);
     const headerToken = getBearer(headers.authorization);
@@ -33,11 +37,15 @@ const verifyTamaraNotification = ({ query = {}, headers = {} } = {}) => {
         throw new AppError('Invalid Tamara notification token.', 401, 'TAMARA_WEBHOOK_INVALID_TOKEN');
     }
 
-    try {
-        return jwt.verify(queryToken, secret, { algorithms: ['HS256'], issuer: 'Tamara' });
-    } catch (_) {
-        throw new AppError('Invalid Tamara notification token.', 401, 'TAMARA_WEBHOOK_INVALID_TOKEN');
+    for (const [country, secret] of secrets) {
+        try {
+            const claims = jwt.verify(queryToken, secret, { algorithms: ['HS256'], issuer: 'Tamara' });
+            return { claims, verifiedMarket: country };
+        } catch (_) {
+            // Try the other merchant account's signing secret.
+        }
     }
+    throw new AppError('Invalid Tamara notification token.', 401, 'TAMARA_WEBHOOK_INVALID_TOKEN');
 };
 
 const normalizeTamaraWebhook = (payload = {}) => {

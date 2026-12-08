@@ -2,6 +2,7 @@
 
 const axios = require('axios');
 const config = require('../../../config/config');
+const { savedTamaraMarket, assertTamaraMarketEligibility } = require('./tamara.market');
 const { BusinessRuleError } = require('../../../shared/errors/AppError');
 
 const CUSTOMER_UNAVAILABLE_MESSAGE = 'Tamara checkout is temporarily unavailable. Please use another payment method or try again later.';
@@ -123,7 +124,7 @@ const assertHttpUrl = (value, code, { requireHttpsInProduction = false } = {}) =
     }
 };
 
-const getTamaraConfig = () => {
+const getTamaraConfig = (countryCode) => {
     const configured = config.payments.tamara || {};
     const environment = trim(process.env.TAMARA_ENV || configured.env || 'sandbox').toLowerCase();
     const apiBaseUrl = normalizeBaseUrl(
@@ -134,13 +135,16 @@ const getTamaraConfig = () => {
         enabled: String(process.env.TAMARA_ENABLED ?? configured.enabled ?? false).toLowerCase() === 'true',
         environment,
         apiBaseUrl,
-        apiToken: trim(process.env.TAMARA_API_TOKEN || configured.apiToken),
+        apiToken: ['AE', 'SA'].includes(countryCode) ? trim(configured.apiTokens[countryCode]) : '',
         returnUrl: trim(process.env.TAMARA_RETURN_URL || configured.returnUrl),
         cancelUrl: trim(process.env.TAMARA_CANCEL_URL || configured.cancelUrl),
         timeoutMs: Math.min(30000, Math.max(1000, Number(process.env.TAMARA_TIMEOUT_MS || configured.timeoutMs || 10000))),
     };
 
-    if (!runtime.enabled || !runtime.apiToken) {
+    if (runtime.enabled && !runtime.apiToken) {
+        throw new BusinessRuleError(`Tamara API key is missing for market ${countryCode}.`, 'TAMARA_MARKET_KEY_MISSING');
+    }
+    if (!runtime.enabled) {
         throw new BusinessRuleError(CUSTOMER_UNAVAILABLE_MESSAGE, 'TAMARA_CONFIGURATION_ERROR');
     }
     assertHttpUrl(runtime.apiBaseUrl, 'TAMARA_CONFIGURATION_ERROR', { requireHttpsInProduction: true });
@@ -173,7 +177,9 @@ const normalizeCheckoutResponse = (data) => {
 };
 
 const createCheckoutSession = async ({ payload, httpClient = null } = {}) => {
-    const runtime = getTamaraConfig();
+    const market = assertTamaraMarketEligibility({ markets: config.payments.tamara.markets,
+        countryCode: payload?.country_code, currency: payload?.total_amount?.currency });
+    const runtime = getTamaraConfig(market.countryCode);
     const client = httpClient || axios.create({
         baseURL: runtime.apiBaseUrl,
         timeout: runtime.timeoutMs,
@@ -218,9 +224,9 @@ const createCheckoutSession = async ({ payload, httpClient = null } = {}) => {
     }
 };
 
-const authoriseOrder = async ({ tamaraOrderId, httpClient = null } = {}) => {
-    const runtime = getTamaraConfig();
-    const orderId = trim(tamaraOrderId);
+const authoriseOrder = async ({ payment, order, httpClient = null } = {}) => {
+    const runtime = getTamaraConfig(savedTamaraMarket(payment, order));
+    const orderId = trim(payment.gatewayPaymentId);
     if (!orderId) throw new BusinessRuleError(CUSTOMER_UNAVAILABLE_MESSAGE, 'TAMARA_ORDER_ID_REQUIRED');
     const client = httpClient || axios.create({
         baseURL: runtime.apiBaseUrl,
@@ -236,8 +242,8 @@ const authoriseOrder = async ({ tamaraOrderId, httpClient = null } = {}) => {
     }
 };
 
-const tamaraApiPost = async ({ path, payload, httpClient = null, failureCode }) => {
-    const runtime = getTamaraConfig();
+const tamaraApiPost = async ({ payment, order, path, payload, httpClient = null, failureCode }) => {
+    const runtime = getTamaraConfig(savedTamaraMarket(payment, order));
     const client = httpClient || axios.create({
         baseURL: runtime.apiBaseUrl,
         timeout: runtime.timeoutMs,
@@ -251,14 +257,14 @@ const tamaraApiPost = async ({ path, payload, httpClient = null, failureCode }) 
     }
 };
 
-const cancelOrder = ({ tamaraOrderId, payload, httpClient = null } = {}) =>
-    tamaraApiPost({ path: `/orders/${encodeURIComponent(trim(tamaraOrderId))}/cancel`, payload, httpClient, failureCode: 'TAMARA_CANCEL_FAILED' });
+const cancelOrder = ({ payment, order, payload, httpClient = null } = {}) =>
+    tamaraApiPost({ payment, order, path: `/orders/${encodeURIComponent(trim(payment.gatewayPaymentId))}/cancel`, payload, httpClient, failureCode: 'TAMARA_CANCEL_FAILED' });
 
-const captureOrder = ({ payload, httpClient = null } = {}) =>
-    tamaraApiPost({ path: '/payments/capture', payload, httpClient, failureCode: 'TAMARA_CAPTURE_FAILED' });
+const captureOrder = ({ payment, order, payload, httpClient = null } = {}) =>
+    tamaraApiPost({ payment, order, path: '/payments/capture', payload, httpClient, failureCode: 'TAMARA_CAPTURE_FAILED' });
 
-const refundOrder = ({ tamaraOrderId, payload, httpClient = null } = {}) =>
-    tamaraApiPost({ path: `/payments/simplified-refund/${encodeURIComponent(trim(tamaraOrderId))}`, payload, httpClient, failureCode: 'TAMARA_REFUND_FAILED' });
+const refundOrder = ({ payment, order, payload, httpClient = null } = {}) =>
+    tamaraApiPost({ payment, order, path: `/payments/simplified-refund/${encodeURIComponent(trim(payment.gatewayPaymentId))}`, payload, httpClient, failureCode: 'TAMARA_REFUND_FAILED' });
 
 module.exports = {
     getTamaraConfig,

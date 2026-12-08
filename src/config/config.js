@@ -142,8 +142,11 @@ const config = {
             // Tamara has enabled it for the production merchant account.
             markets: parseTamaraMarkets(process.env.TAMARA_MARKETS),
             apiBaseUrl: process.env.TAMARA_API_BASE_URL,
-            apiToken: process.env.TAMARA_API_TOKEN,
-            notificationToken: process.env.TAMARA_NOTIFICATION_TOKEN,
+            apiTokens: { AE: process.env.TAMARA_API_TOKEN_AE, SA: process.env.TAMARA_API_TOKEN_SA },
+            notificationTokens: {
+                AE: process.env.TAMARA_NOTIFICATION_TOKEN_AE,
+                SA: process.env.TAMARA_NOTIFICATION_TOKEN_SA,
+            },
             returnUrl: process.env.TAMARA_RETURN_URL ||
                 `${process.env.FRONTEND_URL || 'http://localhost:5173'}/payment/tamara/return`,
             cancelUrl: process.env.TAMARA_CANCEL_URL ||

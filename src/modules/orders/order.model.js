@@ -163,6 +163,7 @@ const orderSchema = new mongoose.Schema(
 
         // Distinguishes wallet-funded orders from externally settled orders.
         // External orders must never enter a wallet-refund path.
+        tamaraMarket: { type: String, enum: ['AE', 'SA'], immutable: true },
         paymentMethod: {
             type: String,
             enum: Object.values(ORDER_PAYMENT_METHODS),
