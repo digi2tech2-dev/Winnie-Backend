@@ -825,6 +825,29 @@ module.exports = {
         fazerCardsPublishEligibleLaunch: fazerCardsPublishEligibleLaunchSchema,
         fazerCardsProductLaunch: fazerCardsProductLaunchSchema,
         fazerCardsProviderProductImport: fazerCardsProviderProductImportSchema,
+        fazerCardsCatalogIdentity: Joi.object({
+            category: Joi.string().trim().max(120).required(),
+            familyKey: Joi.string().trim().uppercase().max(80).required(),
+        }),
+        fazerCardsCatalogProduct: fazerCardsProviderProductImportSchema.fork(['updateExisting'], s => s.forbidden()).keys({
+            currency: Joi.string().trim().uppercase().length(3),
+            productId: objectId(), minQty: Joi.number().integer().min(1).required(),
+            maxQty: Joi.number().integer().min(Joi.ref('minQty')).required(),
+            displayOrder: Joi.number().integer().min(0).default(0),
+            isActive: Joi.boolean().required(), visibleInStore: Joi.boolean().required(), isPaused: Joi.boolean().required(),
+            customerPurchaseEnabled: Joi.boolean().required(), providerExecutionEnabled: Joi.boolean().required(),
+            providerExecutionMode: Joi.when('providerExecutionEnabled', {
+                is: true, then: Joi.string().valid('AUTO_PROVIDER').required(),
+                otherwise: Joi.string().valid('DISABLED', 'MANUAL_FULFILLMENT').required(),
+            }),
+            orderFields: Joi.array().max(100).unique('key').items(Joi.object({
+                id: Joi.string().max(150), key: Joi.string().pattern(/^[a-z][a-z0-9_]*$/).max(100).required(),
+                label: Joi.string().max(200).required(), isActive: Joi.boolean(), required: Joi.boolean(),
+                type: Joi.string().required(), options: Joi.array().items(Joi.string().max(500)).max(200),
+                min: Joi.number().allow(null), max: Joi.number().allow(null), sortOrder: Joi.number(),
+                placeholder: Joi.string().max(500).allow('', null),
+            })),
+        }),
         listFazerCardsProviderProductsQuery,
         // Orders
         listOrdersQuery,

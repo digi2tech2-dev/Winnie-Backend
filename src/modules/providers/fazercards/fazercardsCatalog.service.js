@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const RetrievedCatalog = require('./fazercardsRetrievedCatalog.model');
 const crypto = require('crypto');
 const config = require('../../../config/config');
 const { Provider } = require('../provider.model');
@@ -2398,16 +2399,38 @@ const resolveFazerCardsImportPricing = (providerProduct, payload = {}) => {
     };
 };
 
-const importProviderProduct = async (id, payload = {}, adminUserId = null) => {
+const catalogKey = (familyKey, category) => familyKey + ':' + category.toLocaleLowerCase('en');
+
+const listRetrievedCatalogs = async () => {
+    const records = await RetrievedCatalog.find().sort({ updatedAt: -1 }).lean();
+    return records.map(({ _id, name, familyKey, category, offerCount }) => ({ key: _id, name, familyKey, category, offerCount }));
+};
+
+const retrieveCatalog = async ({ category, familyKey }) => {
+    const { products, pagination } = await listProviderProducts({ category, familyKey, limit: 1 });
+    const offer = products[0];
+    if (!offer || getProviderProductFamilyKey(offer) !== familyKey) throw new NotFoundError('FazerCards catalog');
+    const key = catalogKey(familyKey, category);
+    await RetrievedCatalog.updateOne({ _id: key }, { $set: {
+        category, familyKey, name: offer.categoryName || category, offerCount: pagination.total,
+    } }, { upsert: true });
+    return listRetrievedCatalogs();
+};
+
+const removeRetrievedCatalog = async ({ category, familyKey }) => {
+    await RetrievedCatalog.deleteOne({ _id: catalogKey(familyKey, category) });
+    return listRetrievedCatalogs();
+};
+
+const loadImportableOffer = async (id) => {
     const providerProduct = await ProviderProduct.findById(id).populate('provider', 'name slug providerCode isActive');
     assertImportableProviderProduct(providerProduct);
     if (!providerProduct.provider) throw new NotFoundError('Provider');
 
-    const existing = await Product.findOne({ providerProduct: providerProduct._id, deletedAt: null });
-    if (existing && payload.updateExisting !== true) {
-        throw new ConflictError(`ProviderProduct '${providerProduct.rawName}' has already been imported as '${existing.name}'.`);
-    }
+    return providerProduct;
+};
 
+const buildImportValues = async (providerProduct, payload, existing) => {
     const currency = await normalizeImportCurrency(payload.currency || providerProduct.currency || 'USD');
 
     const productName = String(payload.name || providerProduct.translatedName || providerProduct.rawName || '').trim();
@@ -2460,7 +2483,7 @@ const importProviderProduct = async (id, payload = {}, adminUserId = null) => {
         providerExecutionMode: existing.providerExecutionMode,
         providerBlockReason: existing.providerBlockReason,
     } : draftLaunchControls;
-    const nowUpdate = {
+    return {
         name: productName,
         description: payload.description ?? providerProduct.rawPayload?.category?.note ?? null,
         image: payload.image || null,
@@ -2495,7 +2518,15 @@ const importProviderProduct = async (id, payload = {}, adminUserId = null) => {
         dynamicFields,
         providerMapping,
     };
+};
 
+const importProviderProduct = async (id, payload = {}, adminUserId = null) => {
+    const providerProduct = await loadImportableOffer(id);
+    const existing = await Product.findOne({ providerProduct: id, deletedAt: null });
+    if (existing && payload.updateExisting !== true) {
+        throw new ConflictError(`ProviderProduct '${providerProduct.rawName}' has already been imported as '${existing.name}'.`);
+    }
+    const nowUpdate = await buildImportValues(providerProduct, payload, existing);
     const product = existing
         ? await Product.findByIdAndUpdate(existing._id, { $set: nowUpdate }, { new: true, runValidators: true })
         : await Product.create({ ...nowUpdate, createdBy: adminUserId });
@@ -2505,6 +2536,69 @@ const importProviderProduct = async (id, payload = {}, adminUserId = null) => {
         preview: buildImportPreview(providerProduct.toObject()),
         product,
     };
+};
+
+const saveCatalogProduct = async (id, payload, adminUserId) => {
+    const providerProduct = await loadImportableOffer(id);
+    const key = catalogKey(getProviderProductFamilyKey(providerProduct), providerProduct.category || '');
+    if (!await RetrievedCatalog.exists({ _id: key })) throw new NotFoundError('Retrieved FazerCards catalog');
+    if (await Product.exists({ providerProduct: id, deletedAt: null })) throw new ConflictError('هذا العرض مرتبط بالفعل بمنتج. افتح المنتج المرتبط لتعديله.');
+    let existing = null;
+    if (payload.productId) {
+        existing = await Product.findOne({ _id: payload.productId, deletedAt: null });
+        if (!existing) throw new NotFoundError('Product');
+        if (existing.provider || existing.providerProduct || existing.providerExecutionBlocked) {
+            throw new ConflictError('لا يمكن استبدال ربط قائم أو تجاوز إيقاف التنفيذ من هذا المسار.');
+        }
+    }
+
+    const nowUpdate = await buildImportValues(providerProduct, payload, existing);
+    const { orderFields } = nowUpdate;
+    const product = existing || new Product({ createdBy: adminUserId });
+    const { isActive, visibleInStore, isPaused, customerPurchaseEnabled, providerExecutionEnabled } = payload;
+    const status = isActive && !isPaused ? PRODUCT_STATUSES.AVAILABLE : PRODUCT_STATUSES.UNAVAILABLE;
+    if (providerExecutionEnabled && (providerProduct.available === false || providerProduct.isActive === false
+        || providerProduct.sourceReappearanceReviewRequired || providerProduct.provider.isActive === false)) {
+        throw new BusinessRuleError('العرض أو المورد غير متاح للتفعيل أو يحتاج مراجعة.', 'FAZERCARDS_OFFER_UNAVAILABLE');
+    }
+    const fields = payload.orderFields ?? orderFields;
+    const requiredKeys = new Set(fields.filter(field => field.required !== false && field.isActive !== false).map(field => field.key));
+    if (providerExecutionEnabled && orderFields.some(field => field.required && !requiredKeys.has(field.key))) {
+        throw new BusinessRuleError('تأكد من تفعيل حقول العميل المطلوبة للعرض.', 'FAZERCARDS_REQUIRED_FIELDS_MISSING');
+    }
+    product.set({ ...nowUpdate, isActive, visibleInStore, isPaused, status, customerPurchaseEnabled,
+        displayOrder: payload.displayOrder, minQty: payload.minQty, maxQty: payload.maxQty,
+        orderFields: fields, dynamicFields: buildDynamicFieldsFromOrderFields(fields), catalogManagedOffer: true,
+    });
+    const controls = { isActive, visibleInStore, customerPurchaseEnabled, status, providerExecutionEnabled,
+        providerExecutionMode: payload.providerExecutionMode,
+        _explicitProductLevelAuto: true,
+    };
+    const candidate = { ...product.toObject(), providerProduct: providerProduct.toObject(), provider: providerProduct.provider };
+    const validation = validateBulkLaunchProductUpdate(candidate, controls);
+    if (!validation.ok) {
+        const reason = validation.errors[0];
+        throw new BusinessRuleError(reason.message, reason.code);
+    }
+    product.set(buildBulkLaunchUpdateSet(candidate, controls, validation.requestedMode));
+    if (providerExecutionEnabled && !validation.readiness.configuration.ready) {
+        const reason = validation.readiness.configuration.reasons[0];
+        throw new BusinessRuleError(reason.message, reason.code);
+    }
+    if (existing) product.$where = { updatedAt: existing.updatedAt, deletedAt: null };
+    try {
+        await product.save();
+    } catch (error) {
+        if (error.code === 11000 || error.name === 'DocumentNotFoundError' || error.name === 'VersionError') {
+            throw new ConflictError('تغير المنتج أو تم ربط العرض بالفعل. حدّث قائمة المنتجات.');
+        }
+        throw error;
+    }
+    await createAuditLog({ actorId: adminUserId, actorRole: ACTOR_ROLES.ADMIN,
+        entityType: ENTITY_TYPES.PRODUCT, entityId: product._id, action: existing ? PRODUCT_ACTIONS.UPDATED : PRODUCT_ACTIONS.CREATED,
+        metadata: { action: 'fazercards_catalog_offer_saved', providerProductId: id, providerExecutionEnabled },
+    });
+    return { product };
 };
 
 const normalizeProviderCode = (value) => String(value || '').trim().toUpperCase();
@@ -5350,6 +5444,10 @@ module.exports = {
     completeManualOrder,
     failManualOrder,
     addManualOrderNote,
+    saveCatalogProduct,
+    listRetrievedCatalogs,
+    retrieveCatalog,
+    removeRetrievedCatalog,
     bulkUpdateLaunchControls,
     publishEligibleLaunchControls,
     updateSingleProductLaunchControls,

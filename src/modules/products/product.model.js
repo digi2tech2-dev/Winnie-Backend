@@ -391,6 +391,7 @@ const productSchema = new mongoose.Schema(
          * The sync engine reads this reference to push price updates.
          * UNIQUE: one ProviderProduct → at most one published Product.
          */
+        catalogManagedOffer: Boolean,
         providerProduct: {
             type: mongoose.Schema.Types.ObjectId,
             ref: 'ProviderProduct',
@@ -699,6 +700,10 @@ productSchema.pre('save', async function (next) {
     }
 });
 
+productSchema.index({ providerProduct: 1, catalogManagedOffer: 1 }, {
+    unique: true,
+    partialFilterExpression: { catalogManagedOffer: true, deletedAt: null },
+});
 productSchema.index({ name: 1 });
 productSchema.index({ isActive: 1 });
 productSchema.index({ isActive: 1, isAvailableForApi: 1 });

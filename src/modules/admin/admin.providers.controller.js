@@ -241,6 +241,20 @@ const backfillFazerCardsCatalogFamilies = catchAsync(async (req, res) => {
     sendSuccess(res, data, 'FazerCards legacy catalog families backfilled');
 });
 
+const listRetrievedCatalogs = catchAsync(async (req, res) => {
+    sendSuccess(res, { catalogs: await fazerCardsCatalogSvc.listRetrievedCatalogs() });
+});
+const retrieveCatalog = catchAsync(async (req, res) => {
+    sendSuccess(res, { catalogs: await fazerCardsCatalogSvc.retrieveCatalog(req.body) });
+});
+const removeRetrievedCatalog = catchAsync(async (req, res) => {
+    sendSuccess(res, { catalogs: await fazerCardsCatalogSvc.removeRetrievedCatalog(req.body) });
+});
+const saveCatalogProduct = catchAsync(async (req, res) => {
+    const result = await fazerCardsCatalogSvc.saveCatalogProduct(req.params.id, req.body, req.user._id);
+    sendSuccess(res, { productId: result.product._id });
+});
+
 const listFazerCardsProviderProducts = catchAsync(async (req, res) => {
     const data = await fazerCardsCatalogSvc.listProviderProducts(req.query);
     sendPaginated(res, data.products, data.pagination, 'FazerCards provider products retrieved');
@@ -442,6 +456,7 @@ module.exports = {
     getFazerCardsContract,
     backfillFazerCardsCatalogFamilies,
     listFazerCardsProviderProducts,
+    listRetrievedCatalogs, retrieveCatalog, removeRetrievedCatalog, saveCatalogProduct,
     getFazerCardsProviderProductDetails,
     previewFazerCardsProviderProductImport,
     importFazerCardsProviderProduct,

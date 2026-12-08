@@ -225,6 +225,10 @@ router.get('/providers/fazercards/products/:productId/readiness', authorizeRoles
 router.post('/providers/fazercards/products/:productId/dry-run', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsUnifiedDryRun), providersCtrl.dryRunFazerCardsProduct);
 router.post('/providers/fazercards/orders/:orderId/sync-status', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.syncFazerCardsOrderStatus);
 router.get('/providers/fazercards/orders/:orderId/provider-debug', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.getFazerCardsOrderProviderDebug);
+router.get('/providers/fazercards/retrieved-catalogs', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.listRetrievedCatalogs);
+router.put('/providers/fazercards/retrieved-catalogs', authorizeRoles('ADMIN'), requireExplicitPermission('suppliers.manage'), validateBody(schemas.fazerCardsCatalogIdentity), providersCtrl.retrieveCatalog);
+router.delete('/providers/fazercards/retrieved-catalogs', authorizeRoles('ADMIN'), requireExplicitPermission('suppliers.manage'), validateBody(schemas.fazerCardsCatalogIdentity), providersCtrl.removeRetrievedCatalog);
+router.post('/providers/fazercards/provider-products/:id/store-product', authorizeRoles('ADMIN'), requirePermission('products.manage'), requireExplicitPermission('suppliers.manage'), validateBody(schemas.fazerCardsCatalogProduct), providersCtrl.saveCatalogProduct);
 router.get('/providers/fazercards/provider-products', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateQuery(schemas.listFazerCardsProviderProductsQuery), providersCtrl.listFazerCardsProviderProducts);
 router.get('/providers/fazercards/provider-products/:id/import-preview', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), providersCtrl.previewFazerCardsProviderProductImport);
 router.post('/providers/fazercards/provider-products/:id/import', authorizeRoles('ADMIN'), requirePermission('suppliers.manage'), validateBody(schemas.fazerCardsProviderProductImport), providersCtrl.importFazerCardsProviderProduct);
