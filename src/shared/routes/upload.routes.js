@@ -17,10 +17,14 @@ const authorize = require('../middlewares/authorize');
 const { createUpload, validateUploadedFiles } = require('../middlewares/upload');
 const { BusinessRuleError } = require('../errors/AppError');
 const { sendSuccess } = require('../utils/apiResponse');
+const { shrinkImageFile } = require('../utils/imageShrink');
 
 const router = Router();
 
 const ALLOWED_CATEGORIES = new Set(['products', 'categories', 'payments']);
+
+// Catalog images shown as cards are scaled down after upload (same path and format).
+const SHRINK_CATEGORIES = new Set(['products', 'categories']);
 
 // All upload routes require auth + admin
 router.use(authenticate);
@@ -46,12 +50,17 @@ router.post('/:category', (req, res, next) => {
     const upload = createUpload(category);
     upload.single('image')(req, res, (err) => {
         if (err) return next(err);
-        return validateUploadedFiles(req, res, (validationError) => {
+        return validateUploadedFiles(req, res, async (validationError) => {
             if (validationError) return next(validationError);
             if (!req.file) {
                 return next(
                     new BusinessRuleError('No image file provided.', 'MISSING_FILE')
                 );
+            }
+
+            if (SHRINK_CATEGORIES.has(category)) {
+                // Never fails the upload: on any problem the original file is kept.
+                await shrinkImageFile(req.file.path);
             }
 
             const relativePath = `/uploads/${category}/${req.file.filename}`;
