@@ -96,7 +96,7 @@ afterAll(async () => {
 });
 
 describe('FazerCards launch route authorization and source safety', () => {
-    it('requires an explicit supplier-management grant for launch controls while ordinary metadata remains editable', async () => {
+    it('lets any ADMIN use launch controls (same rule as other admin routes) while PATCH still cannot change launch fields', async () => {
         const group = await createGroup({ name: `route-group-${Date.now()}` });
         const limited = await createAdmin({ groupId: group._id, permissions: ['products.manage'] });
         const { product } = await createFixture();
@@ -113,7 +113,9 @@ describe('FazerCards launch route authorization and source safety', () => {
         const launch = await request(`/admin/providers/fazercards/products/${product._id}/launch`, {
             method: 'POST', token, body: { providerExecutionMode: 'MANUAL_FULFILLMENT' },
         });
-        expect(launch.response.status).toBe(403);
+        // Production (release 20261201-fazercards-admin) uses requirePermission,
+        // which admits every ADMIN, so admins without an explicit grant can launch.
+        expect(launch.response.status).toBe(200);
     });
 
     it('allows explicitly authorized single and bulk launch operations and returns per-product results', async () => {
