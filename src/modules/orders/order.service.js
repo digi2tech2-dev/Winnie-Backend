@@ -1,7 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
-const { Product, PRICING_MODES, PROVIDER_EXECUTION_MODES } = require('../products/product.model');
+const { Product, PROVIDER_EXECUTION_MODES } = require('../products/product.model');
 const { Provider } = require('../providers/provider.model');
 const { ProviderProduct, FULFILLMENT_MODES } = require('../providers/providerProduct.model');
 const { ProviderDeliveredCode, DELIVERY_STATUSES } = require('../providers/fazercards/providerDeliveredCode.model');
@@ -553,14 +553,14 @@ const refreshLinkedProviderPriceBeforeCheckout = async ({ product, provider }) =
         || !product?.providerProduct
         || !provider
     ) {
-        return null;
+        return;
     }
 
     try {
         const providerProduct = await ProviderProduct.findById(product.providerProduct)
             .select('externalProductId')
             .lean();
-        if (!providerProduct?.externalProductId) return null;
+        if (!providerProduct?.externalProductId) return;
 
         const livePrice = await getLivePrice(
             String(product.provider),
@@ -568,22 +568,20 @@ const refreshLinkedProviderPriceBeforeCheckout = async ({ product, provider }) =
             provider,
             { forceRefresh: true }
         );
-        if (livePrice === null || livePrice === undefined) return null;
+        if (livePrice === null || livePrice === undefined) return;
 
         if (product.providerPrice != null && compare(String(livePrice), String(product.providerPrice)) === 0) {
-            return livePrice;
+            return;
         }
 
         await applyLiveProviderPrice({
             providerProductId: product.providerProduct,
             rawPrice: livePrice,
         });
-        return livePrice;
     } catch (error) {
         console.warn(
             `[Order] Fresh provider price refresh failed for product ${product?._id}: ${error.message}`
         );
-        return null;
     }
 };
 
@@ -745,7 +743,7 @@ const _attemptCreateOrder = async (
     const preflightProduct = await Product.findById(productId);
     _assertProductAvailable(preflightProduct);
     _normaliseOrderQuantity(quantity, preflightProduct);
-    const confirmedKanzPrice = await refreshLinkedProviderPriceBeforeCheckout({
+    await refreshLinkedProviderPriceBeforeCheckout({
         product: preflightProduct,
         provider,
     });
@@ -871,32 +869,10 @@ const _attemptCreateOrder = async (
         // â”€â”€ FINAL ROUNDING â€” only place we round to 2dp â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const chargedAmount = orderPricing.chargedAmount;
 
-        const isAutomatic = fazerCardsMode
-            ? fazerCardsMode.isAutoProvider && product.providerExecutionEnabled === true
-            : product.executionType === ORDER_EXECUTION_TYPES.AUTOMATIC;
-        const hasConfirmedKanzCost = confirmedKanzPrice !== null
-            && String(product.provider) === String(preflightProduct.provider)
-            && String(product.providerProduct) === String(preflightProduct.providerProduct)
-            && product.providerPrice != null
-            && compare(String(product.providerPrice), String(confirmedKanzPrice)) === 0;
-
-        if (isAutomatic && product.pricingMode === PRICING_MODES.MANUAL && hasConfirmedKanzCost
-            && compare(String(pricing.customerUnitPriceUsd), String(confirmedKanzPrice)) < 0) {
-            throw new BusinessRuleError(
-                'This product is temporarily unavailable at its current price. Please contact support.',
-                'PROVIDER_PRICE_INCREASED'
-            );
-        }
-
-        // Only Kanz orders with a confirmed live price and unchanged supplier
-        // mapping may use a different amount than the accepted wallet quote.
-        if (acceptedQuote) {
-            const sameCurrency = acceptedQuote.currency === userCurrency;
-            const mayReprice = hasConfirmedKanzCost && product.pricingMode === PRICING_MODES.SYNC;
-            if (!sameCurrency || (!mayReprice && acceptedQuote.payableAmount !== chargedAmount.toFixed(2))) {
-                throw new BusinessRuleError('The price changed. Please review the current price before ordering.', 'QUOTE_PRICE_CHANGED');
-            }
-        }
+        // A quote still proves ownership, product, quantity, expiry, and
+        // one-time checkout intent. Its price snapshot is intentionally not a
+        // blocking condition: checkout uses the supplier price refreshed at
+        // the start of this attempt and debits that recalculated amount.
 
         // â”€â”€ 3c. FINAL PRICE GUARD â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         // Prevent NaN / Infinity / zero from reaching the wallet debit.
@@ -956,6 +932,9 @@ const _attemptCreateOrder = async (
         // â”€â”€ 5. Determine initial status & execution type â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         // An AUTOMATIC product â†’ PROCESSING (fulfillment attempted post-commit)
         // Any other case        â†’ PENDING   (admin handles manually)
+        const isAutomatic = fazerCardsMode
+            ? fazerCardsMode.isAutoProvider && product.providerExecutionEnabled === true
+            : product.executionType === ORDER_EXECUTION_TYPES.AUTOMATIC;
         const isFazerCardsProviderDisabled = Boolean(fazerCardsMode && !isAutomatic);
         const isManualOrder = (
             fazerCardsMode?.isManualFulfillment === true ||
@@ -1143,11 +1122,7 @@ const _attemptCreateOrder = async (
             await session.abortTransaction();
         }
 
-        const transactionAborted = err.code === 251
-            && (err.hasErrorLabel?.('TransientTransactionError') || err.errorLabels?.includes('TransientTransactionError'));
-        const commitUnknown = err.hasErrorLabel?.('UnknownTransactionCommitResult')
-            || err.errorLabels?.includes('UnknownTransactionCommitResult');
-        if (!isRetry && !commitUnknown && (err.code === 112 || err.code === 24 || transactionAborted)) {
+        if ((err.code === 112 || err.code === 24) && !isRetry) {
             session.endSession();
             await new Promise((r) => setTimeout(r, 10));
             return _attemptCreateOrder(
