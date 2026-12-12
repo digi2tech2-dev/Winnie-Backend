@@ -8,7 +8,7 @@
  *   - Accepts multipart/form-data with a single 'image' field
  *   - Returns { success: true, data: { path: '/uploads/<category>/<filename>' } }
  *
- * Supported categories: products, categories, payments
+ * Supported categories: products, categories, payments, announcements
  */
 
 const { Router } = require('express');
@@ -21,10 +21,10 @@ const { shrinkImageFile } = require('../utils/imageShrink');
 
 const router = Router();
 
-const ALLOWED_CATEGORIES = new Set(['products', 'categories', 'payments']);
+const ALLOWED_CATEGORIES = new Set(['products', 'categories', 'payments', 'announcements']);
 
 // Catalog images shown as cards are scaled down after upload (same path and format).
-const SHRINK_CATEGORIES = new Set(['products', 'categories']);
+const SHRINK_CATEGORIES = new Set(['products', 'categories', 'announcements']);
 
 // All upload routes require auth + admin
 router.use(authenticate);

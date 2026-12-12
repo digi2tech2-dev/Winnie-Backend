@@ -33,6 +33,7 @@ const clientRoutes = require('./modules/client/client.routes');
 const clientCompatRoutes = require('./modules/clientCompat/clientCompat.routes');
 const { clientCompatLimiter } = require('./modules/clientCompat/clientCompat.rateLimiter');
 const reviewRoutes = require('./modules/reviews/review.routes');
+const announcementRoutes = require('./modules/announcements/announcement.routes');
 const adminCatalogRoutes = require('./modules/admin/admin.catalog.routes');
 const adminRoutes = require('./modules/admin/admin.routes');    // ← dashboard router
 const meRoutes = require('./modules/me/me.routes');          // ← user panel
@@ -159,6 +160,7 @@ app.use(`${API_PREFIX}/providers`, providerRoutes);
 app.use(`${API_PREFIX}/client/api`, clientCompatLimiter, clientCompatRoutes);
 app.use(`${API_PREFIX}/client`, clientRoutes);
 app.use(`${API_PREFIX}/public`, reviewRoutes.publicRouter);
+app.use(`${API_PREFIX}/public`, announcementRoutes.publicRouter);
 app.use(`${API_PREFIX}/reviews`, reviewRoutes.customerRouter);
 
 // ── User Panel ─────────────────────────────────────────────────────────────────
@@ -293,6 +295,7 @@ app.get(`${API_PREFIX}/public/catalog`, async (req, res) => {
 // ── Admin Routes ──────────────────────────────────────────────────────────────
 app.use(`${API_PREFIX}/admin/whatsapp`, whatsappAdminRoutes);
 app.use(`${API_PREFIX}/admin`, reviewRoutes.adminRouter);
+app.use(`${API_PREFIX}/admin`, announcementRoutes.adminRouter);
 app.use(`${API_PREFIX}/admin`, adminRoutes);
 app.use(`${API_PREFIX}/admin`, adminCatalogRoutes);
 app.use(`${API_PREFIX}/admin/currencies`, currencyRoutes);
