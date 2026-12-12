@@ -17,6 +17,7 @@ const { BusinessRuleError, ConflictError, NotFoundError } = require('../../../sh
 const { normalizeTamaraAddress } = require('./tamara.address');
 const { assertTamaraMarketEligibility, savedTamaraMarket } = require('./tamara.market');
 const { buildTamaraCheckoutPayload } = require('./tamara.checkout');
+const { loadPurchaseLabel } = require('../../../shared/utils/purchaseLabel');
 const { createCheckoutSession, getTamaraConfig } = require('./tamara.client');
 
 const CHECKOUT_IN_PROGRESS_MESSAGE = 'Tamara checkout is being prepared. Please wait a moment and refresh your order.';
@@ -183,18 +184,21 @@ const createTamaraOrderCheckout = async ({
     // one-way remote checkout. Local validation failures must never look like
     // an uncertain Tamara request or block a later safe retry.
     const [product, customer, successfulOrderCount] = await Promise.all([
-        Product.findById(order.productId).select('_id name sku'),
+        Product.findById(order.productId).select('_id name sku category'),
         User.findById(userId).select('_id email createdAt'),
         Order.countDocuments({ userId, status: ORDER_STATUS.COMPLETED }),
     ]);
     if (!product) throw new NotFoundError('Product');
     if (!customer) throw new NotFoundError('User');
+    // WEB-013: Tamara sees what was actually bought ("Amazon (AE) - 500 AED"), not just "500 AED".
+    const purchaseName = (await loadPurchaseLabel(product)).slice(0, 255);
+    const tamaraProduct = { _id: product._id, sku: product.sku, name: purchaseName || product.name };
 
     const runtime = tamaraRuntimeConfig || getTamaraConfig(countryCode);
     const payload = buildTamaraCheckoutPayload({
         markets: config.payments.tamara.markets,
         order,
-        product,
+        product: tamaraProduct,
         customer,
         shippingAddress: payment.shippingAddress,
         merchantUrls: {

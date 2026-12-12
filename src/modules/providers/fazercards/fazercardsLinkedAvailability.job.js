@@ -86,6 +86,26 @@ async function checkLinkedCatalog(adapter, group) {
     return { complete: true, blocked };
 }
 
+// WEB-014: say which catalog failed and how, so repeated failures can be traced.
+// Only non-secret fields: the client already strips credentials from these.
+function describeCheckFailure(group, error) {
+    const spec = catalogs[group?.family] || {};
+    const detail = {
+        family: group?.family ?? null,
+        path: spec.path ?? null,
+        parent: group?.parent ?? null,
+        offers: Array.isArray(group?.offers) ? group.offers.length : 0,
+        httpStatus: error?.httpStatus ?? null,
+        requestId: error?.requestId ?? null,
+        message: String(error?.safeUpstreamMessage || error?.message || '').slice(0, 200) || null,
+    };
+    try {
+        return JSON.stringify(detail);
+    } catch {
+        return '';
+    }
+}
+
 // The application's background-job owner runs one catalog per tick; checkout
 // shares the client's supplier-wide rate-limit cooldown.
 const SWEEP_INTERVAL_MS = 15 * 60_000;
@@ -114,7 +134,7 @@ async function tick() {
             if (!complete) console.warn('[FazerCardsAvailability] Incomplete catalog response; availability retained.');
         } catch (error) {
             if (error.code === 'FAZERCARDS_RATE_LIMITED' && !group.retried) pending.push({ ...group, retried: true });
-            else console.warn('[FazerCardsAvailability] Catalog check failed:', error.code || error.name);
+            else console.warn('[FazerCardsAvailability] Catalog check failed:', error.code || error.name, describeCheckFailure(group, error));
         }
     } catch (error) {
         console.warn('[FazerCardsAvailability] Catalog scan failed:', error.code || error.name);
@@ -134,4 +154,4 @@ function stop() {
     timer = null;
 }
 
-module.exports = { start, stop, loadLinkedCatalogs, checkLinkedCatalog };
+module.exports = { start, stop, loadLinkedCatalogs, checkLinkedCatalog, describeCheckFailure };

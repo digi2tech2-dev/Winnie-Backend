@@ -8,6 +8,7 @@
  */
 
 const { User } = require('../users/user.model');
+const { attachPurchaseLabels } = require('../../shared/utils/purchaseLabel');
 const { WalletTransaction } = require('../wallet/walletTransaction.model');
 const userService = require('../users/user.service');
 const { buildApiAccessMetadata } = require('../users/apiAccess.service');
@@ -484,11 +485,16 @@ const getOrders = catchAsync(async (req, res) => {
             .sort(orderSort)
             .skip(skip)
             .limit(limit)
-            .populate('productId', 'name image')
+            .populate('productId', 'name image category')
             .lean(),
         Order.countDocuments(filter),
     ]);
 
+    // WEB-013: order history names what was bought ("Amazon (AE) - 500 AED").
+    await attachPurchaseLabels(orders);
+    for (const order of orders) {
+        if (order?.productId && typeof order.productId === 'object') delete order.productId.category;
+    }
     const safeOrders = await sanitizeCustomerOrders(orders);
     sendPaginated(res, sanitizePricingForSupervisor(safeOrders, req.user), { page, limit, total, pages: Math.ceil(total / limit) }, 'Orders retrieved.');
 });

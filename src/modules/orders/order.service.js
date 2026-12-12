@@ -48,6 +48,7 @@ const {
 const { getLivePrice } = require('../providers/providerPriceCache');
 const { applyLiveProviderPrice } = require('../providers/providerProductSync.service');
 const { toDecimal, toStr, toFiat, multiply, subtract, add, isPositive, compare } = require('../../shared/utils/decimalPrecision');
+const { loadPurchaseLabel, attachPurchaseLabels } = require('../../shared/utils/purchaseLabel');
 const config = require('../../config/config');
 const fazerCardsContracts = require('../providers/fazercards/fazercardsContracts');
 const {
@@ -922,6 +923,10 @@ const _attemptCreateOrder = async (
             }
         }
 
+        // WEB-013: the wallet line names what was bought ("Amazon (AE) - 500 AED").
+        // Read outside the transaction on purpose; on any problem it falls back to product.name.
+        const purchaseName = await loadPurchaseLabel(product);
+
         // â”€â”€ 4. Atomic Debit (in user currency) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const { walletDeducted, creditUsedAmount } = await debitWalletAtomic({
             userId,
@@ -931,7 +936,7 @@ const _attemptCreateOrder = async (
             sourceType: TRANSACTION_SOURCE_TYPES.ORDER,
             sourceId: orderId,
             currency: userCurrency,
-            description: `Payment for: ${product.name} x${qty}`,
+            description: `Payment for: ${purchaseName || product.name} x${qty}`,
             metadata: {
                 orderId: orderId.toString(),
                 productId: product._id.toString(),
@@ -1894,14 +1899,19 @@ const getOrderById = async (orderId, userId = null) => {
     if (userId) filter.userId = userId;
 
     const order = await Order.findOne(filter)
-        .populate('productId', 'name basePrice minQty maxQty executionType')
+        .populate('productId', 'name basePrice minQty maxQty executionType category')
         .populate('userId', 'name email');
 
     if (!order) throw new NotFoundError('Order');
     const customerVisibleOrder = userId ? await resolveCustomerVisibleOrder(order) : order;
     const orderWithDelivery = await attachDeliveryMetadata(customerVisibleOrder);
     const orderWithReview = userId ? await attachReviewMetadata(orderWithDelivery, userId) : orderWithDelivery;
-    return userId ? sanitizeOrderForCustomer(orderWithReview) : orderWithDelivery;
+    if (!userId) return orderWithDelivery;
+    const customerOrder = sanitizeOrderForCustomer(orderWithReview);
+    // WEB-013: show the customer what they bought ("Amazon (AE) - 500 AED").
+    await attachPurchaseLabels([customerOrder]);
+    if (customerOrder?.productId && typeof customerOrder.productId === 'object') delete customerOrder.productId.category;
+    return customerOrder;
 };
 
 module.exports = {
