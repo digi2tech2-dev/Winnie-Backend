@@ -185,6 +185,13 @@ const CATEGORY_ACTIONS = Object.freeze({
     DELETED: 'CATEGORY_DELETED',
 });
 
+/** Offers & news (announcement) lifecycle actions. */
+const ANNOUNCEMENT_ACTIONS = Object.freeze({
+    CREATED: 'ANNOUNCEMENT_CREATED',
+    UPDATED: 'ANNOUNCEMENT_UPDATED',
+    DELETED: 'ANNOUNCEMENT_DELETED',
+});
+
 /**
  * Flat set of ALL valid action strings — used by the model enum validator
  * and the service-layer guard.
@@ -203,6 +210,7 @@ const ALL_ACTIONS = Object.freeze([
     ...Object.values(ADMIN_ACTIONS),
     ...Object.values(PRODUCT_ACTIONS),
     ...Object.values(CATEGORY_ACTIONS),
+    ...Object.values(ANNOUNCEMENT_ACTIONS),
 ]);
 
 /** Entity types that can be the subject of an audit event. */
@@ -216,6 +224,7 @@ const ENTITY_TYPES = Object.freeze({
     PROVIDER: 'PROVIDER',
     PRODUCT: 'PRODUCT',
     CATEGORY: 'CATEGORY',
+    ANNOUNCEMENT: 'ANNOUNCEMENT',
     SETTING: 'SETTING',
     REFERRAL_RELATIONSHIP: 'REFERRAL_RELATIONSHIP',
     REFERRAL_COMMISSION: 'REFERRAL_COMMISSION',
@@ -247,6 +256,7 @@ module.exports = {
     ADMIN_ACTIONS,
     PRODUCT_ACTIONS,
     CATEGORY_ACTIONS,
+    ANNOUNCEMENT_ACTIONS,
     ALL_ACTIONS,
     ENTITY_TYPES,
     ACTOR_ROLES,
