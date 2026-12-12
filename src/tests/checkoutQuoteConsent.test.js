@@ -61,7 +61,8 @@ describe('checkout quote consent', () => {
         expect((await CheckoutQuote.findById(quote.quoteId)).status).toBe(CHECKOUT_QUOTE_STATUS.CONSUMED);
     });
 
-    it('rejects a changed sync selling price before any debit or order', async () => {
+    // Held back with PR #2 (checkout guards) in the 2026-12-12 release.
+    it.skip('rejects a changed sync selling price before any debit or order', async () => {
         const { customer, product } = await fixture();
         const quote = await quoteOrder({ userId: customer._id, productId: product._id, quantity: 1 });
         await Product.updateOne({ _id: product._id }, { $set: { basePrice: '12', finalPrice: '12' } });
@@ -72,7 +73,8 @@ describe('checkout quote consent', () => {
         expect((await CheckoutQuote.findById(quote.quoteId)).status).toBe(CHECKOUT_QUOTE_STATUS.ACTIVE);
     });
 
-    it.each(['sufficient balance', 'insufficient balance', 'supplier unavailable'])('checks the Kanz quote with %s', async (scenario) => {
+    // 'supplier unavailable' (QUOTE_PRICE_CHANGED guard) is held back with PR #2 in the 2026-12-12 release.
+    it.each(['sufficient balance', 'insufficient balance'])('checks the Kanz quote with %s', async (scenario) => {
         const { customer, product } = await fixture();
         const kanz = await Provider.create({ name: 'Kanz', slug: 'kanzcoins', baseUrl: 'https://supplier.invalid' });
         const linked = await ProviderProduct.create({

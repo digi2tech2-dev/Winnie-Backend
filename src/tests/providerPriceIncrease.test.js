@@ -230,7 +230,9 @@ describe('provider price synchronization and checkout', () => {
         expect(executeOrderSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('retries one labeled transaction abort without duplicate financial effects', async () => {
+    // Held back with PR #2 (checkout guards) in the 2026-12-12 release.
+
+    it.skip('retries one labeled transaction abort without duplicate financial effects', async () => {
         const fixture = await createFixture({ executionType: ORDER_EXECUTION_TYPES.AUTOMATIC });
         const originalStartSession = mongoose.startSession.bind(mongoose);
         let startedTransactions = 0;
@@ -312,7 +314,9 @@ describe('provider price synchronization and checkout', () => {
         expect(await WalletTransaction.countDocuments({ userId: fixture.customer._id, type: 'DEBIT' })).toBe(1);
     });
 
-    it('blocks automatic fulfillment before debit when the manual selling price is below confirmed Kanz cost', async () => {
+    // Held back with PR #2 (checkout guards) in the 2026-12-12 release.
+
+    it.skip('blocks automatic fulfillment before debit when the manual selling price is below confirmed Kanz cost', async () => {
         const fixture = await createFixture({
             catalogPrice: '1.25',
             sellPrice: '1.10',
